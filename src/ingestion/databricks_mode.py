@@ -14,7 +14,7 @@ import io
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date
 from typing import Any
 
@@ -36,6 +36,28 @@ def batch_paths(volume: str, source: str, batch_id: str) -> tuple[str, str]:
 def to_ndjson_bytes(payloads: list[dict[str, Any]]) -> bytes:
     lines = [json.dumps(p, default=str) for p in payloads]
     return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+
+def _find_job_id(workspace: Any, target: str) -> str | None:
+    """Job id for ``target``, including Asset Bundle dev-renamed jobs.
+
+    The Jobs API ``name`` filter is exact, so a dev job renamed to
+    ``[dev <user>] <target>`` is missed by a name-filtered list. Try the exact
+    lookup first, then scan all jobs matching ``name == target`` or a
+    bundle-dev suffix ``name.endswith(f"] {target}")``.
+    """
+    def collect(jobs: Iterable[Any]) -> list[Any]:
+        matches = []
+        for job in jobs:
+            name = getattr(job, "name", None)
+            if name and (name == target or name.endswith(f"] {target}")):
+                matches.append(job)
+        return matches
+
+    matches = collect(workspace.jobs.list(name=target))
+    if not matches:
+        matches = collect(workspace.jobs.list())
+    return str(matches[0].job_id) if matches else None
 
 
 def require_databricks_settings(settings: Settings) -> None:
@@ -87,13 +109,14 @@ def upload_and_run(
 
     job_id = settings.databricks_job_id
     if not job_id:
-        matches = [j for j in workspace.jobs.list(name=settings.databricks_job_name)]
-        if not matches:
+        target = settings.databricks_job_name
+        found = _find_job_id(workspace, target)
+        if found is None:
             raise DatabricksModeError(
-                f"no Databricks job named {settings.databricks_job_name!r}; set "
+                f"no Databricks job named {target!r}; set "
                 "DATABRICKS_JOB_ID or deploy the Asset Bundle "
                 "(databricks bundle deploy -t dev).")
-        job_id = str(matches[0].job_id)
+        job_id = found
     parameters = {"catalog": settings.uc_catalog, "batch_id": batch_id,
                   "batch_date": batch_date.isoformat(),
                   "landing_volume": settings.uc_landing_volume}

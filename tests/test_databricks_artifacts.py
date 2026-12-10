@@ -1,8 +1,19 @@
 """Offline checks for Databricks-mode helpers and emitted artifacts."""
 
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
-from src.ingestion.databricks_mode import batch_paths, to_ndjson_bytes
+import pytest
+
+from src.ingestion.config import Settings
+from src.ingestion.databricks_mode import (
+    DatabricksModeError,
+    _find_job_id,
+    batch_paths,
+    to_ndjson_bytes,
+    upload_and_run,
+)
 from src.transformations.gold import gold_ddl
 from src.transformations.silver import scd2_merge_sql
 
@@ -75,3 +86,81 @@ def test_job_file_wraps_job_and_is_serverless():
                   "autoscale:", "data_security_mode:", "runtime_engine:",
                   "custom_tags:", "spark_conf:", "enable_elastic_disk:"):
         assert field not in job, field
+
+
+class _FakeJobs:
+    def __init__(self, jobs):
+        self._jobs = jobs
+        self.run_now_calls = []
+
+    def list(self, name=None):
+        # Mirror the Jobs API: the name filter is exact (case-insensitive).
+        if name is not None:
+            return [j for j in self._jobs if j.name == name]
+        return list(self._jobs)
+
+    def run_now(self, job_id, job_parameters):
+        self.run_now_calls.append({"job_id": job_id, "job_parameters": job_parameters})
+        return SimpleNamespace(run_id=99)
+
+    def get_run(self, run_id):
+        state = SimpleNamespace(
+            life_cycle_state=SimpleNamespace(name="TERMINATED"),
+            result_state=SimpleNamespace(name="SUCCESS"))
+        return SimpleNamespace(state=state)
+
+
+class _FakeWorkspace:
+    def __init__(self, jobs):
+        self.jobs = _FakeJobs(jobs)
+        self.files = SimpleNamespace(upload=lambda *a, **kw: None)
+
+
+def _job(name, job_id):
+    return SimpleNamespace(name=name, job_id=job_id)
+
+
+def test_find_job_id_matches_exact_name():
+    ws = _FakeWorkspace([_job("other_job", 1), _job("healthcare_daily_job", 7)])
+    assert _find_job_id(ws, "healthcare_daily_job") == "7"
+
+
+def test_find_job_id_matches_bundle_dev_prefixed_name():
+    ws = _FakeWorkspace([
+        _job("other healthcare_daily_job", 1),
+        _job("healthcare_daily_job_v2", 2),
+        _job("[dev alice@example.com] healthcare_daily_job", 42),
+    ])
+    assert _find_job_id(ws, "healthcare_daily_job") == "42"
+
+
+def test_find_job_id_returns_none_without_match():
+    ws = _FakeWorkspace([
+        _job("[dev alice@example.com] healthcare_daily_job_v2", 2),
+        _job("other_job", 3),
+    ])
+    assert _find_job_id(ws, "healthcare_daily_job") is None
+
+
+def test_upload_and_run_finds_dev_prefixed_job_without_job_id():
+    settings = Settings(
+        databricks_host="https://dbc.example.com", databricks_token="token",
+        databricks_job_id="", databricks_job_name="healthcare_daily_job")
+    ws = _FakeWorkspace([_job("[dev alice@example.com] healthcare_daily_job", 42)])
+    result = upload_and_run(
+        settings, {"hospitals": [{"a": 1}]}, "b1", date(2026, 12, 11),
+        poll_interval_seconds=1, sleep=lambda _: None, workspace=ws)
+    assert result["job_id"] == 42
+    assert result["status"] == "success"
+    assert ws.jobs.run_now_calls[0]["job_id"] == 42
+
+
+def test_upload_and_run_without_matching_job_raises():
+    settings = Settings(
+        databricks_host="https://dbc.example.com", databricks_token="token",
+        databricks_job_id="", databricks_job_name="healthcare_daily_job")
+    ws = _FakeWorkspace([_job("other_job", 3)])
+    with pytest.raises(DatabricksModeError, match="healthcare_daily_job"):
+        upload_and_run(
+            settings, {"hospitals": [{"a": 1}]}, "b1", date(2026, 12, 11),
+            poll_interval_seconds=1, sleep=lambda _: None, workspace=ws)
