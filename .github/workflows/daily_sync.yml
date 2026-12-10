@@ -1,0 +1,59 @@
+name: Daily Healthcare Sync
+
+# 02:00 UTC daily + manual trigger. Local mode runs the full DuckDB pipeline
+# and publishes the executive brief as a job summary/artifact; choose
+# "databricks" (manual only) when workspace secrets are configured to upload
+# to Unity Catalog and trigger the Asset-Bundle job instead.
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "local (DuckDB) or databricks (Unity Catalog)"
+        type: choice
+        options: [local, databricks]
+        default: local
+      limit:
+        description: "Rows per source"
+        type: string
+        default: "500"
+
+jobs:
+  daily-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Daily sync
+        env:
+          FDA_API_KEY: ${{ secrets.FDA_API_KEY }}
+          CMS_HOSPITAL_CSV_URL: ${{ vars.CMS_HOSPITAL_CSV_URL }}
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_JOB_ID: ${{ vars.DATABRICKS_JOB_ID }}
+          UC_CATALOG: ${{ vars.UC_CATALOG || 'healthcare_dev' }}
+        run: |
+          MODE="${{ inputs.mode || 'local' }}"
+          LIMIT="${{ inputs.limit || '500' }}"
+          python -m src.ingestion --mode "$MODE" --limit "$LIMIT" | tee sync-summary.json
+      - name: Executive brief (local runs)
+        if: ${{ inputs.mode != 'databricks' }}
+        run: |
+          python -m src.agent_ops.daily_brief | tee brief.md
+          cat brief.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: daily-brief-${{ github.run_id }}
+          path: |
+            data/reports/
+            sync-summary.json
+          retention-days: 30

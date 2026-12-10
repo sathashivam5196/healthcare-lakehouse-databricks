@@ -1,0 +1,38 @@
+# Databricks Asset Bundle -- Healthcare Lakehouse
+#   databricks bundle validate
+#   databricks bundle deploy -t dev
+#   databricks bundle deploy -t prod
+# Works on Databricks Free Edition (serverless) and Enterprise workspaces:
+# the job uses the serverless environment, no cluster to provision/pay for.
+bundle:
+  name: healthcare-lakehouse
+
+variables:
+  catalog:
+    description: Unity Catalog catalog (healthcare_dev / healthcare_prod)
+    default: healthcare_dev
+  landing_volume:
+    description: Unity Catalog Volume path for raw NDJSON landing files
+    default: /Volumes/healthcare_dev/landing/raw_files
+
+resources:
+  jobs:
+    healthcare_daily_job:
+      file: ./resources/healthcare_daily_job.yml
+
+targets:
+  dev:
+    mode: development
+    default: true
+    variables:
+      catalog: healthcare_dev
+      landing_volume: /Volumes/healthcare_dev/landing/raw_files
+    workspace:
+      host: ${env.DATABRICKS_HOST}
+  prod:
+    mode: production
+    variables:
+      catalog: healthcare_prod
+      landing_volume: /Volumes/healthcare_prod/landing/raw_files
+    workspace:
+      host: ${env.DATABRICKS_HOST}

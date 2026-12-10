@@ -1,0 +1,34 @@
+# Secrets / local config -- never commit
+.env
+.env.*
+!.env.example
+
+# Virtualenvs & Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local data (DuckDB warehouse, watermarks, landing files, reports)
+data/
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.ndjson
+
+# Databricks Asset Bundles local state
+.databricks/
+bundle*.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
