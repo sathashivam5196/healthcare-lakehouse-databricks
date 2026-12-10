@@ -13,9 +13,9 @@ resources:
         hospital quality, Bronze -> Silver -> Gold in Unity Catalog.
       parameters:
         - name: catalog
-          default: ${variables.catalog}
+          default: "${var.catalog}"
         - name: landing_volume
-          default: ${variables.landing_volume}
+          default: "${var.landing_volume}"
         - name: batch_id
           default: scheduled
         - name: batch_date

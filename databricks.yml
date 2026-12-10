@@ -7,6 +7,12 @@
 bundle:
   name: healthcare-lakehouse
 
+# No workspace.host is set here: variable interpolation is unsupported for
+# authentication-related fields. The Databricks CLI picks up
+# DATABRICKS_HOST (and DATABRICKS_TOKEN) from the environment automatically.
+include:
+  - resources/*.yml
+
 variables:
   catalog:
     description: Unity Catalog catalog (healthcare_dev / healthcare_prod)
@@ -15,11 +21,6 @@ variables:
     description: Unity Catalog Volume path for raw NDJSON landing files
     default: /Volumes/healthcare_dev/landing/raw_files
 
-resources:
-  jobs:
-    healthcare_daily_job:
-      file: ./resources/healthcare_daily_job.yml
-
 targets:
   dev:
     mode: development
@@ -27,12 +28,10 @@ targets:
     variables:
       catalog: healthcare_dev
       landing_volume: /Volumes/healthcare_dev/landing/raw_files
-    workspace:
-      host: ${env.DATABRICKS_HOST}
   prod:
     mode: production
+    workspace:
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
     variables:
       catalog: healthcare_prod
       landing_volume: /Volumes/healthcare_prod/landing/raw_files
-    workspace:
-      host: ${env.DATABRICKS_HOST}

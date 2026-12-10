@@ -45,3 +45,33 @@ def test_bundle_and_sql_files_exist():
     job = (ROOT / "resources" / "healthcare_daily_job.yml").read_text(encoding="utf-8")
     assert "0 0 2 * * ?" in job  # 02:00 UTC daily
     assert "environment_key: Default" in job  # serverless
+
+
+def test_bundle_uses_include_and_env_auth():
+    bundle = (ROOT / "databricks.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+    # Job pulled in via a top-level include glob, not an invalid `file:` ref.
+    assert "include:\n  - resources/*.yml" in bundle
+    assert "file: ./resources/healthcare_daily_job.yml" not in bundle
+    # Interpolation is unsupported for workspace.host; the CLI must fall
+    # back to the DATABRICKS_HOST / DATABRICKS_TOKEN environment variables.
+    # (prod may still set workspace.root_path, which production mode requires.)
+    assert "${env.DATABRICKS_HOST}" not in bundle
+    assert "host:" not in bundle
+
+
+def test_job_file_wraps_job_and_is_serverless():
+    job = (ROOT / "resources" / "healthcare_daily_job.yml").read_text(
+        encoding="utf-8").replace("\r\n", "\n")
+    assert "resources:\n  jobs:\n    healthcare_daily_job:" in job
+    # ${var.*} is the bundle-variable substitution; it resolves at deploy
+    # time to the target's catalog/landing_volume (quoted = YAML string).
+    assert '"${var.catalog}"' in job
+    assert '"${var.landing_volume}"' in job
+    # Free Edition serverless: an environment spec, and no cluster fields
+    # (which serverless compute does not support).
+    assert "environments:" in job and "environment_version:" in job
+    for field in ("job_cluster_key:", "job_clusters:", "spark_version:",
+                  "node_type_id:", "driver_node_type_id:", "num_workers:",
+                  "autoscale:", "data_security_mode:", "runtime_engine:",
+                  "custom_tags:", "spark_conf:", "enable_elastic_disk:"):
+        assert field not in job, field
