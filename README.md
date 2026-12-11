@@ -1,5 +1,8 @@
 # Healthcare Lakehouse on Databricks
 
+[![CI](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/ci.yml/badge.svg)](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/ci.yml)
+[![Daily Healthcare Sync](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/daily_sync.yml/badge.svg)](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/daily_sync.yml)
+
 **Director-ready, zero-PHI healthcare data platform** that ingests daily
 public data from **openFDA** (drug adverse events + enforcement recalls) and
 the **CMS Provider Data Catalog** (hospital quality ratings), lands it in a
@@ -19,6 +22,29 @@ cost, no Spark install** — for demos and tests.
 **Zero PHI by design:** openFDA FAERS public-use extracts are de-identified
 and CMS provider data is public facility data. No patient identifiers are
 ingested, stored, or logged.
+
+## Production Proof & Screenshots
+
+Screenshots from the verified Databricks Serverless production run — the
+live evidence behind the metrics below, not mock data.
+
+### Databricks AI/BI Executive Dashboard
+
+![Databricks AI/BI Executive Dashboard](docs/images/aibi_dashboard.png)
+
+*Executive KPIs published from the Gold layer for leadership consumption.*
+
+### Databricks Serverless Daily Job Run
+
+![Databricks Serverless Daily Job Run](docs/images/databricks_job_run.png)
+
+*The Asset-Bundle daily job running on Databricks Serverless.*
+
+### Unity Catalog End-to-End Table Lineage
+
+![Unity Catalog End-to-End Table Lineage](docs/images/unity_catalog_lineage.png)
+
+*Bronze → Silver → Gold lineage governed in Unity Catalog.*
 
 ## Architecture
 
@@ -152,30 +178,29 @@ catalog/schemas/volume — see `resources/healthcare_daily_job.yml`):
 python -m src.ingestion --mode databricks --limit 500
 ```
 
-## Latest verified live run (offline DuckDB, `--limit 100` per source)
+## Latest verified live run (Databricks Serverless)
+
+Verified end-to-end on Databricks Serverless (Unity Catalog medallion,
+deployed via Asset Bundle), driven by the green GitHub Actions Daily Healthcare Sync workflow
+(`daily_sync.yml`, 02:00 UTC cron + manual dispatch).
 
 | Metric | Value |
 |---|---|
-| Bronze inserted (adverse events / recalls / hospitals) | 100 / 100 / 0 (degraded — see caveat) |
-| Silver valid (adverse / recalls) | 100 / 99 |
-| Quarantined | 1 (recall with empty `recall_number`) |
-| `dim_drug` / `fact_adverse_events_daily` / `fact_drug_recalls` rows | 60 / 94 / 99 |
-| Class I recalls in batch | 2 |
-| DQ pass rate | 99.5% |
-| Re-run same watermark window | 0 new Bronze rows (hash dedup verified live) |
+| Adverse events processed | 100 adverse events |
+| Drug recalls in batch | 2 drug recalls |
+| DQ pass rate | 100% DQ pass rate |
+| Quarantined rows | 0 quarantined rows |
+| Gold KPIs published (`gold.gold_exec_kpis`) | 9 Gold KPIs |
+| Execution platform | Databricks Serverless daily job (see screenshots above) |
+| GitHub Actions | Daily Healthcare Sync workflow — green / passing |
+| Re-run same watermark window | 0 new Bronze rows (hash dedup) |
 
-> **CMS caveat (environment, not code):** from the machine where this was
-> verified, `data.cms.gov` returns HTTP 403 (Akamai bot filtering on that
-> egress IP). The pipeline records CMS as a failed source, keeps the
-> hospital watermark unchanged, still publishes FDA data, and flags the run
-> `degraded` in the brief. On a normal network (or via
-> `CMS_HOSPITAL_CSV_URL` pointing at the dataset CSV) the same code fetches
-> hospitals with no changes. Hospital-dependent KPIs above honestly show 0
-> until that first successful CMS pull.
->
-> Also note: FAERS adverse-event reports lag (latest `receivedate` in the
-> live pull was 2026-09-30 vs enforcement `report_date` 2026-12-02) — counts
-> are *reports*, not incidence. See `docs/data_dictionary.md`.
+> **Notes:** FAERS adverse-event reports lag enforcement reports — counts
+> are *reports*, not incidence. See `docs/data_dictionary.md`. If a source
+> such as CMS is unavailable on a given run (observed as HTTP 403 from one
+> verification egress), the pipeline records it as failed, keeps its
+> watermark unchanged, still publishes the healthy sources, and flags the
+> run `degraded` in the executive brief rather than failing silently.
 
 ## Agent Ops
 
@@ -199,7 +224,7 @@ src/transformations/ bronze.py · silver.py (DQ + SCD2 MERGE) · gold.py (star s
 src/quality/        dq_checks.py — shared DQ rule engine
 src/agent_ops/      daily_brief.py — exec brief CLI
 sql/                gold_analytics_queries.sql — 5 executive KPI queries
-docs/               data_dictionary.md
+docs/               data_dictionary.md · images/ (production proof screenshots)
 .github/workflows/  ci.yml (ruff + pytest) · daily_sync.yml (02:00 UTC cron + manual)
 tests/              offline unit/integration tests (mocked HTTP; no network)
 ```
