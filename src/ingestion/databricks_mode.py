@@ -14,7 +14,7 @@ import io
 import json
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from datetime import date
 from typing import Any
 
@@ -41,23 +41,26 @@ def to_ndjson_bytes(payloads: list[dict[str, Any]]) -> bytes:
 def _find_job_id(workspace: Any, target: str) -> str | None:
     """Job id for ``target``, including Asset Bundle dev-renamed jobs.
 
-    The Jobs API ``name`` filter is exact, so a dev job renamed to
-    ``[dev <user>] <target>`` is missed by a name-filtered list. Try the exact
-    lookup first, then scan all jobs matching ``name == target`` or a
-    bundle-dev suffix ``name.endswith(f"] {target}")``.
+    An exact ``name == target`` match wins first. Only if none exists do we
+    fall back to a DAB-prefixed name ending with ``f" {target}"`` (e.g.
+    ``[dev <user>] healthcare_daily_job``), preferring the bracketed bundle
+    prefix over any other ``" <target>"`` suffix. The bracket tier keeps a
+    merely similar name such as ``other healthcare_daily_job`` from beating
+    the actual dev job when both are present.
     """
-    def collect(jobs: Iterable[Any]) -> list[Any]:
-        matches = []
+    # Exact match first (the name-filtered list is exact on the real API;
+    # the equality check also guards fakes/mocks that ignore the filter).
+    for job in workspace.jobs.list(name=target):
+        if getattr(job, "name", None) == target:
+            return str(job.job_id)
+
+    jobs = list(workspace.jobs.list())
+    for suffix in (f"] {target}", f" {target}"):
         for job in jobs:
             name = getattr(job, "name", None)
-            if name and (name == target or name.endswith(f"] {target}")):
-                matches.append(job)
-        return matches
-
-    matches = collect(workspace.jobs.list(name=target))
-    if not matches:
-        matches = collect(workspace.jobs.list())
-    return str(matches[0].job_id) if matches else None
+            if name and name.endswith(suffix):
+                return str(job.job_id)
+    return None
 
 
 def require_databricks_settings(settings: Settings) -> None:

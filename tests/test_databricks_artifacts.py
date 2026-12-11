@@ -134,6 +134,22 @@ def test_find_job_id_matches_bundle_dev_prefixed_name():
     assert _find_job_id(ws, "healthcare_daily_job") == "42"
 
 
+def test_find_job_id_resolves_dab_prefixed_name_when_no_exact_match():
+    ws = _FakeWorkspace([
+        _job("healthcare_daily_job_v2", 2),
+        _job("[dev bob@example.com] healthcare_daily_job", 42),
+    ])
+    assert _find_job_id(ws, "healthcare_daily_job") == "42"
+
+
+def test_find_job_id_prefers_exact_name_over_dab_prefixed_name():
+    ws = _FakeWorkspace([
+        _job("[dev bob@example.com] healthcare_daily_job", 42),
+        _job("healthcare_daily_job", 7),
+    ])
+    assert _find_job_id(ws, "healthcare_daily_job") == "7"
+
+
 def test_find_job_id_returns_none_without_match():
     ws = _FakeWorkspace([
         _job("[dev alice@example.com] healthcare_daily_job_v2", 2),

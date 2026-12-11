@@ -80,7 +80,7 @@ jobs:
           CMS_HOSPITAL_CSV_URL: ${{ vars.CMS_HOSPITAL_CSV_URL }}
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
-          DATABRICKS_JOB_ID: ${{ vars.DATABRICKS_JOB_ID }}
+          DATABRICKS_JOB_ID: ${{ secrets.DATABRICKS_JOB_ID }}
           UC_CATALOG: ${{ vars.UC_CATALOG || 'healthcare_dev' }}
           LIMIT: ${{ inputs.limit || '500' }}
         run: |
