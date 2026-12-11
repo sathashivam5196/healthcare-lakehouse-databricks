@@ -105,7 +105,8 @@ def upload_and_run(
                                   indent=2).encode()),
             overwrite=True)
         manifest["files"][source] = entry
-        logger.info("uploaded s3://%s rows=%d", data_path, len(payloads))
+        logger.info("uploaded to Unity Catalog Volume %s rows=%d",
+                    data_path, len(payloads))
 
     job_id = settings.databricks_job_id
     if not job_id:

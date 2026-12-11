@@ -3,12 +3,15 @@
 [![CI](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/ci.yml/badge.svg)](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/ci.yml)
 [![Daily Healthcare Sync](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/daily_sync.yml/badge.svg)](https://github.com/sathashivam5196/healthcare-lakehouse-databricks/actions/workflows/daily_sync.yml)
 
-**Director-ready, zero-PHI healthcare data platform** that ingests daily
-public data from **openFDA** (drug adverse events + enforcement recalls) and
-the **CMS Provider Data Catalog** (hospital quality ratings), lands it in a
-Unity Catalog medallion architecture (**Bronze → Silver → Gold**), publishes
-executive KPIs, and can be run end-to-end **locally with DuckDB — no cloud
-cost, no Spark install** — for demos and tests.
+**Zero-PHI healthcare data platform** that ingests daily public data from
+**openFDA** (drug adverse events + enforcement recalls) and the **CMS
+Provider Data Catalog** (hospital quality ratings), lands it in a Unity
+Catalog medallion architecture (**Bronze → Silver → Gold**), publishes
+executive KPIs, and can also be run end-to-end **locally with DuckDB — no
+cloud cost, no Spark install** — for demos and tests. Claims below are
+limited to behaviour implemented in this repository; see
+[Enterprise Production Trade-Offs](#enterprise-production-trade-offs-scoped-out-for-free-edition)
+for what a production deployment would still need.
 
 ## Business value
 
@@ -23,10 +26,12 @@ cost, no Spark install** — for demos and tests.
 and CMS provider data is public facility data. No patient identifiers are
 ingested, stored, or logged.
 
-## Production Proof & Screenshots
+## Screenshots (Databricks Serverless run)
 
-Screenshots from the verified Databricks Serverless production run — the
-live evidence behind the metrics below, not mock data.
+Screenshots from a Databricks Serverless run of this pipeline (committed
+under `docs/images/`). They illustrate the deployed job/dashboard/lineage;
+row counts on any given run depend on the upstream feeds that day — see
+the snapshot note under "A recorded live run" below.
 
 ### Databricks AI/BI Executive Dashboard
 
@@ -69,7 +74,7 @@ flowchart LR
     end
     subgraph Consume["Consumption"]
         BI["Databricks AI/BI Dashboard<br/>sql/gold_analytics_queries.sql"]
-        AGENT["pc-ai-agent<br/>python -m src.agent_ops.daily_brief<br/>JSON + Markdown exec brief"]
+        AGENT["pc-ai-agent (local only)<br/>python -m src.agent_ops.daily_brief<br/>reads the local DuckDB file"]
     end
     FDA --> CLI
     CMS --> CLI
@@ -78,8 +83,6 @@ flowchart LR
     LAND --> BRONZE --> SILVER --> GOLD
     SILVER --> OPS
     GOLD --> BI
-    GOLD --> AGENT
-    OPS --> AGENT
     DUCK --> AGENT
 ```
 
@@ -89,7 +92,6 @@ flowchart LR
 erDiagram
     dim_date ||--o{ fact_adverse_events_daily : event_date
     dim_drug ||--o{ fact_adverse_events_daily : drug_name
-    dim_hospital ||--o{ silver_hospitals_scd2 : "history (Silver)"
     fact_drug_recalls }o--|| dim_date : event_date
     dim_date {
         int date_key PK
@@ -127,6 +129,16 @@ erDiagram
     }
 ```
 
+Notes on the diagrams, matching the code: `dim_hospital` (Gold) is sourced
+from the current `silver_hospitals` table and has no fact-table foreign
+key in this schema; hospital history lives in the Silver
+`silver_hospitals_scd2` table, outside the star. `daily_brief` reads only
+the local DuckDB database (`ops_pipeline_runs`, `gold_exec_kpis`,
+`ops_dq_results` in that file) — it does not read Databricks Gold/ops
+tables. Silver adverse events/recalls are rebuilt cumulatively from all
+Bronze rows (deduplicated by natural key, latest `_ingested_at`) on every
+Databricks run, matching local mode.
+
 ## How it runs
 
 **Daily flow:** watermarked incremental fetch (exponential-backoff retries,
@@ -141,14 +153,33 @@ with Liquid Clustering → executive KPIs + agent brief.
 | | `--mode local` (default) | `--mode databricks` |
 |---|---|---|
 | Engine | DuckDB on your laptop | Unity Catalog + serverless job |
-| Use | Demo, develop, test, CI — offline, $0 | Production publishing |
+| Use | Demo, develop, test, CI — offline, $0 | Publishing the same medallion tables to Unity Catalog |
 | Trigger | Runs tasks in-process | Uploads NDJSON to a UC Volume via the Databricks SDK Files API, triggers the Asset-Bundle job, polls to completion |
 
 Databricks deployment is via **Asset Bundles** (`databricks.yml` +
 `resources/healthcare_daily_job.yml`, targets `dev`/`prod` → catalogs
 `healthcare_dev`/`healthcare_prod`, schemas `landing, bronze, silver, gold,
 ops`). The job uses the serverless environment, so it runs on **Free
-Edition and Enterprise** workspaces alike.
+Edition and Enterprise** workspaces alike. Its built-in cron schedule is
+**paused** (`pause_status: PAUSED`): GitHub Actions (`daily_sync.yml`)
+orchestrates the daily upload and triggers the job with the live
+`batch_id`/`batch_date`, rather than the job firing with placeholder
+schedule defaults (see the comment in `resources/healthcare_daily_job.yml`).
+
+## Enterprise Production Trade-Offs (Scoped Out for Free Edition)
+
+This repository deliberately targets what runs on a single Free Edition
+workspace plus a laptop. The following production concerns are intentionally
+**not** implemented here; each is a scoped follow-up, not a silent gap:
+
+| Concern | In this repo | Enterprise production trade-off |
+|---|---|---|
+| Infrastructure as code | Asset Bundle variables only; catalog/schemas/volume are one-time DDL notes in `resources/healthcare_daily_job.yml` | Terraform-managed workspaces, Unity Catalog metastore, VPC/PrivateLink endpoints so job/storage traffic never traverses the public internet |
+| Identity & auth | Personal access token (`DATABRICKS_TOKEN`) from env/secrets | Service principals with OAuth (M2M) or workload identity federation; short-lived tokens, per-environment principals, rotation/audit — no long-lived PATs |
+| Unity Catalog governance | Tables created under the deploying user; no grants modelled | Explicit `GRANT`/`DENY` per principal, row/column-level security and Attribute-Based Access Control (ABAC) tags, metastore audit log shipping |
+| Alerting | GitHub Actions job status + `::warning::`/`::error::` annotations; `ops_pipeline_runs`/`ops_dq_results` for inspection | PagerDuty/Slack/email paging on failed runs, DQ pass-rate breaches, and stale-data SLOs, routed by severity |
+| Delta housekeeping | Append/overwrite writes only; no lifecycle policy | Scheduled `VACUUM` with retention bounds, Delta `OPTIMIZE`/Liquid Clustering maintenance, time-travel and table-retention policies per layer |
+| Promotion across workspaces (multi-workspace promotion) | Bundle targets `dev`/`prod` variables in one workspace-file layout | Separate dev/stage/prod workspaces, CI-driven bundle promotion with approvals, per-workspace secrets/identity, and drift detection |
 
 ## Quickstart
 
@@ -178,13 +209,18 @@ catalog/schemas/volume — see `resources/healthcare_daily_job.yml`):
 python -m src.ingestion --mode databricks --limit 500
 ```
 
-## Latest verified live run (Databricks Serverless)
+## A recorded live run (snapshot, not a guarantee)
 
-Verified end-to-end on Databricks Serverless (Unity Catalog medallion,
-deployed via Asset Bundle), driven by the green GitHub Actions Daily Healthcare Sync workflow
-(`daily_sync.yml`, 02:00 UTC cron + manual dispatch).
+The pipeline was run end-to-end on Databricks Serverless (Unity Catalog
+medallion, deployed via Asset Bundle) via the GitHub Actions Daily
+Healthcare Sync workflow (`daily_sync.yml`, 02:00 UTC cron + manual
+dispatch). The numbers below are that run's snapshot — upstream feed
+volumes and DQ outcomes vary day to day, so treat them as an example
+output shape, not expected values. After any run, the verifiable record
+is in `ops.ops_pipeline_runs`, `ops.ops_dq_results`, and
+`gold.gold_exec_kpis` for that `batch_id`.
 
-| Metric | Value |
+| Metric | Recorded value (that run) |
 |---|---|
 | Adverse events processed | 100 adverse events |
 | Drug recalls in batch | 2 drug recalls |
@@ -192,7 +228,7 @@ deployed via Asset Bundle), driven by the green GitHub Actions Daily Healthcare 
 | Quarantined rows | 0 quarantined rows |
 | Gold KPIs published (`gold.gold_exec_kpis`) | 9 Gold KPIs |
 | Execution platform | Databricks Serverless daily job (see screenshots above) |
-| GitHub Actions | Daily Healthcare Sync workflow — green / passing |
+| GitHub Actions | `daily_sync.yml` (see workflow for current mode/failure behaviour) |
 | Re-run same watermark window | 0 new Bronze rows (hash dedup) |
 
 > **Notes:** FAERS adverse-event reports lag enforcement reports — counts
@@ -218,7 +254,7 @@ inventing numbers.
 ## Repository map
 
 ```
-databricks.yml · resources/healthcare_daily_job.yml   Asset Bundle (dev/prod, serverless, 02:00 UTC)
+databricks.yml · resources/healthcare_daily_job.yml   Asset Bundle (dev/prod, serverless; job cron paused — GitHub Actions triggers it)
 src/ingestion/      clients (openFDA/CMS, retries), Pydantic schemas, watermark, CLI (local|databricks)
 src/transformations/ bronze.py · silver.py (DQ + SCD2 MERGE) · gold.py (star schema) · databricks_main.py · local_duckdb.py
 src/quality/        dq_checks.py — shared DQ rule engine
@@ -234,8 +270,12 @@ tests/              offline unit/integration tests (mocked HTTP; no network)
 - `pyproject.toml` (Python ≥3.12; developed on 3.14), `.env.example`,
   `.gitignore` (`.env`, `.venv`, `data/` never committed).
 - GitHub Actions: `ci.yml` on push/PR; `daily_sync.yml` on a 02:00 UTC
-  cron + `workflow_dispatch` (local DuckDB by default; Databricks when
-  secrets are configured).
+  cron + `workflow_dispatch`. Scheduled runs use Databricks mode
+  automatically when `DATABRICKS_HOST`/`DATABRICKS_TOKEN` secrets are
+  set and fall back to local DuckDB only when they are not; manual
+  dispatch respects the selected mode. A run fails hard on
+  `status=failed`, zero ingested rows, or failed sources other than
+  CMS (expected Akamai 403 there only warns).
 - PySpark is an optional extra (`pip install -e ".[databricks]"`) — it is
   provided by Databricks runtimes/serverless and intentionally not needed
   for local runs.

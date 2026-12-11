@@ -9,7 +9,9 @@ ANSI safety (Serverless ``spark.sql.ansi.enabled=true``): every numeric
 cast uses ``TRY_CAST`` and every ratio uses ``TRY_DIVIDE`` (NULL instead of
 ``DIVIDE_BY_ZERO`` when the denominator is 0), so a 0-row Silver input --
 e.g. an empty ``silver_hospitals`` after a CMS 403 -- produces empty Gold
-tables instead of failing the job.
+tables instead of failing the job. The ``dim_date`` spine is additionally
+bounded (floor 1990-01-01, at most ~40 years -- see ``DIM_DATE_MAX_DAYS``),
+mirroring local mode, so an outlier date cannot explode ``SEQUENCE``.
 """
 
 from __future__ import annotations
@@ -18,6 +20,13 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover
     from pyspark.sql import SparkSession
+
+# ``dim_date`` spine bounds, mirroring local DuckDB mode
+# (``local_duckdb.run_gold``): never start before 1990-01-01 and never
+# span more than ~40 years of daily rows, so one outlier Silver date
+# cannot explode the ``SEQUENCE`` spine.
+DIM_DATE_FLOOR = "1990-01-01"
+DIM_DATE_MAX_DAYS = 365 * 40
 
 
 def gold_ddl(catalog: str) -> list[str]:
@@ -87,15 +96,22 @@ def build_gold(spark: SparkSession, catalog: str) -> None:
     spark.sql(
         f"""CREATE OR REPLACE TABLE {g}.dim_date AS
             WITH bounds AS (
-              SELECT MIN(event_date) AS lo, MAX(event_date) AS hi
+              SELECT MIN(event_date) AS mn, MAX(event_date) AS mx
               FROM {s}.silver_adverse_events
+            ), bounded AS (
+              SELECT GREATEST(mn, DATE '{DIM_DATE_FLOOR}') AS lo,
+                     LEAST(mx,
+                           GREATEST(mn, DATE '{DIM_DATE_FLOOR}')
+                           + INTERVAL {DIM_DATE_MAX_DAYS} DAY) AS hi
+              FROM bounds
+              WHERE mn IS NOT NULL AND mx IS NOT NULL
             )
             SELECT TRY_CAST(DATE_FORMAT(d, 'yyyyMMdd') AS INT) AS date_key, d AS full_date,
                    YEAR(d) AS year, MONTH(d) AS month, DAY(d) AS day,
                    DATE_FORMAT(d, 'yyyy-MM') AS year_month,
                    CASE WHEN DAYOFWEEK(d) = 1 THEN 7
                         ELSE DAYOFWEEK(d) - 1 END AS iso_weekday
-            FROM bounds
+            FROM bounded
             LATERAL VIEW EXPLODE(SEQUENCE(lo, hi, INTERVAL 1 DAY)) t AS d
             WHERE lo IS NOT NULL AND hi IS NOT NULL"""
     )

@@ -1,9 +1,13 @@
 # Daily job: Bronze (landing NDJSON) -> Silver (+DQ, SCD2) -> Gold star schema.
 # Serverless environment => runs on Free Edition and Enterprise alike.
-# Schedule: 02:00 UTC daily (quartz). Note the intended trigger is the
-# ingestion client (`--mode databricks` uploads files, then run_now with
-# batch_id/batch_date for that day); the cron is a safety net for days a
-# landing batch was already uploaded. Set pause_status: PAUSED to disable.
+# Schedule PAUSED (pause_status: PAUSED below): GitHub Actions
+# (`.github/workflows/daily_sync.yml`, 02:00 UTC cron + manual dispatch)
+# orchestrates the daily upload and triggers this job with the live
+# `batch_id`/`batch_date` for that day via the ingestion client
+# (`--mode databricks` uploads NDJSON, then run_now). The job's own cron
+# defaults to batch_id=scheduled / batch_date=2026-01-01, so firing it
+# unattended would reprocess a stale placeholder batch -- unpause only
+# if you wire real dynamic batch parameters into the schedule.
 resources:
   jobs:
     healthcare_daily_job:
@@ -23,7 +27,10 @@ resources:
       schedule:
         quartz_cron_expression: "0 0 2 * * ?"
         timezone_id: UTC
-        pause_status: UNPAUSED
+        # PAUSED: GitHub Actions daily_sync.yml triggers this job with the
+        # live batch_id/batch_date (see header comment). Do not unpause
+        # without dynamic schedule parameters.
+        pause_status: PAUSED
       tasks:
         - task_key: bronze_silver_gold
           environment_key: Default

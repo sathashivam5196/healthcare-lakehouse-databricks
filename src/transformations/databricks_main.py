@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 
@@ -87,16 +87,23 @@ def main(argv: list[str] | None = None) -> int:
     from src.transformations.bronze import bronze_ddl, ingest_batch
     from src.transformations.gold import build_gold, gold_ddl
     from src.transformations.silver import (
+        AUDIT_COLUMNS,
+        adverse_failed_rules,
+        deduplicate_latest,
         flatten_adverse,
         flatten_hospitals,
         flatten_recalls,
+        hospital_failed_rules,
+        recall_failed_rules,
         scd2_merge_sql,
         silver_ddl,
+        split_valid_invalid,
     )
 
     catalog = args.catalog
     landing = args.landing_volume or f"/Volumes/{catalog}/landing/raw_files"
     spark = SparkSession.builder.getOrCreate()
+    started_at = datetime.now(UTC).replace(tzinfo=None)
     for stmt in bronze_ddl(catalog) + silver_ddl(catalog) + gold_ddl(catalog):
         if stmt.strip():
             spark.sql(stmt)
@@ -104,58 +111,89 @@ def main(argv: list[str] | None = None) -> int:
     # Bronze. ``ingest_batch`` re-checks emptiness itself, so direct callers
     # are safe too; checking here first avoids even building audit columns
     # for a 0-byte landing file.
+    bronze_inserted: dict[str, int] = {}
     for source in ("adverse_events", "drug_recalls", "hospitals"):
         path = f"{landing}/{source}/{args.batch_id}.ndjson"
         raw = _read_raw_ndjson(spark, path)
         if not getattr(raw, "columns", None) or raw.isEmpty():
+            bronze_inserted[source] = 0
             continue
-        ingest_batch(spark, raw, catalog, source, args.batch_id)
+        bronze_inserted[source] = int(
+            ingest_batch(spark, raw, catalog, source, args.batch_id))
 
-    # Silver (standardise Bronze of this batch; DQ split to quarantine).
-    # Bronze tables were created by ``bronze_ddl`` above even when a batch
-    # was empty, and ``flatten_*`` carries an explicit ``from_json`` schema,
-    # so every frame here has its full output schema even with 0 rows.
-    bronze = {src: spark.table(f"{catalog}.bronze.raw_{src}")
-              .filter(F.col("_batch_id") == args.batch_id) for src in
-              ("adverse_events", "drug_recalls", "hospitals")}
-    silver = {
-        "adverse_events": flatten_adverse(bronze["adverse_events"]),
-        "drug_recalls": flatten_recalls(bronze["drug_recalls"]),
-        "hospitals": flatten_hospitals(bronze["hospitals"]),
-    }
-    valid_ae = silver["adverse_events"].filter(
-        F.col("safety_report_id").isNotNull() & F.col("drug_name").isNotNull()
-        & F.col("event_date").isNotNull())
+    # Silver: cumulative rebuild from ALL Bronze (matching local DuckDB
+    # mode), deduplicated by natural key on the latest ``_ingested_at``,
+    # then the shared DQ rules split valid rows from quarantine. A daily
+    # run must never destroy historical Silver rows -- overwriting from
+    # only ``_batch_id == today`` did exactly that. Bronze tables were
+    # created by ``bronze_ddl`` above even when a batch was empty, and
+    # ``flatten_*`` carries an explicit ``from_json`` schema, so every
+    # frame here has its full output schema even with 0 rows.
+    def _drop_audit(df):
+        present = [c for c in AUDIT_COLUMNS if c in df.columns]
+        return df.drop(*present) if present else df
+
+    silver_specs = (
+        ("adverse_events", flatten_adverse, "safety_report_id",
+         adverse_failed_rules()),
+        ("drug_recalls", flatten_recalls, "recall_number",
+         recall_failed_rules()),
+        ("hospitals", flatten_hospitals, "facility_id",
+         hospital_failed_rules()),
+    )
+    valid_by_source: dict[str, object] = {}
+    invalid_by_source: dict[str, object] = {}
+    deduped_counts: dict[str, int] = {}
+    silver_payload_cols: dict[str, list[str]] = {}
+    for source, flatten_fn, key_col, failed_rules in silver_specs:
+        bronze_all = spark.table(f"{catalog}.bronze.raw_{source}")
+        flattened = flatten_fn(bronze_all, preserve_audit=True)
+        deduped = deduplicate_latest(flattened, key_col)
+        deduped_counts[source] = deduped.count()
+        valid, invalid = split_valid_invalid(deduped, failed_rules)
+        valid_by_source[source] = valid
+        invalid_by_source[source] = invalid
+        silver_payload_cols[source] = _drop_audit(valid).columns
+
+    valid_ae = _drop_audit(valid_by_source["adverse_events"])
     (valid_ae.write.format("delta").mode("overwrite")
      .saveAsTable(f"{catalog}.silver.silver_adverse_events"))
-    valid_rec = silver["drug_recalls"].filter(
-        F.col("recall_number").isNotNull() & F.col("event_date").isNotNull())
+    valid_rec = _drop_audit(valid_by_source["drug_recalls"])
     (valid_rec.write.format("delta").mode("overwrite")
      .saveAsTable(f"{catalog}.silver.silver_drug_recalls"))
-
-    # NB: the ``== 2`` needs parentheses -- ``&`` binds tighter than ``==``
-    # in Python, so without them this would be ``(a & b & length) == 2``.
-    hospitals = _hospital_row_hash(spark, silver["hospitals"].filter(
-        F.col("facility_id").isNotNull() & F.col("facility_name").isNotNull()
-        & (F.length(F.col("state")) == 2)))
-    (hospitals.drop("row_hash").write.format("delta").mode("overwrite")
+    # Current hospitals table is likewise cumulative (latest valid row per
+    # facility), so a 0-row hospitals batch (CMS 403 day) rewrites the
+    # same history instead of wiping it -- and ``dim_hospital``, built
+    # from this table in Gold, is preserved with it.
+    valid_hospitals_cum = _drop_audit(valid_by_source["hospitals"])
+    (valid_hospitals_cum.write.format("delta").mode("overwrite")
      .saveAsTable(f"{catalog}.silver.silver_hospitals"))
-    # MERGE close-changed must see the new row_hash on the staging table:
-    (hospitals.write.format("delta").mode("overwrite")
-     .saveAsTable(f"{catalog}.silver.silver_hospitals_staging"))
-    # Skip the SCD2 MERGE entirely when this batch has no valid hospitals
-    # (e.g. CMS 403 upstream) instead of merging from an empty source.
+
+    # SCD2 staging/merge is driven by THIS batch's valid hospitals only
+    # (local-mode semantics): the cumulative deduped rows whose winning
+    # ``_batch_id`` is the current batch. On an empty/invalid-only batch
+    # neither the staging table nor ``silver_hospitals_scd2`` is touched.
+    hospitals_with_audit = valid_by_source["hospitals"]
+    if "_batch_id" in hospitals_with_audit.columns:
+        batch_hospitals = hospitals_with_audit.filter(
+            F.col("_batch_id") == args.batch_id)
+    else:  # pragma: no cover - Bronze always carries _batch_id
+        batch_hospitals = hospitals_with_audit
+    hospitals = _hospital_row_hash(spark, _drop_audit(batch_hospitals))
     if not hospitals.isEmpty():
+        # MERGE close-changed must see the new row_hash on staging:
+        (hospitals.write.format("delta").mode("overwrite")
+         .saveAsTable(f"{catalog}.silver.silver_hospitals_staging"))
         for stmt in scd2_merge_sql(catalog, args.batch_date):
             if stmt.strip() and not stmt.strip().startswith("--"):
                 spark.sql(stmt)
 
-    # DQ metrics (invalid = silver rows excluded above vs bronze batch rows)
+    # DQ metrics over the deduplicated cumulative Silver evaluation
+    # (rows_in = deduped rows evaluated, passed + failed = rows_in).
     metrics = []
-    for source, valid_df in (("adverse_events", valid_ae), ("drug_recalls", valid_rec),
-                             ("hospitals", hospitals)):
-        rows_in = bronze[source].count()
-        rows_passed = valid_df.count()
+    for source, _flatten_fn, _key_col, _failed in silver_specs:
+        rows_in = deduped_counts[source]
+        rows_passed = valid_by_source[source].count()
         metrics.append((args.batch_id, source, f"{source}_standard",
                         rows_in, rows_passed, max(0, rows_in - rows_passed)))
     dq_rows = [
@@ -180,18 +218,19 @@ def main(argv: list[str] | None = None) -> int:
     # again between sources would wipe the rows just written.
     spark.sql(f"DELETE FROM {catalog}.silver.silver_quarantine "
               f"WHERE batch_id = '{args.batch_id}'")
-    for source, key, valid_df in (
-        ("adverse_events", "safety_report_id", valid_ae),
-        ("drug_recalls", "recall_number", valid_rec),
-        ("hospitals", "facility_id", hospitals),
-    ):
-        invalid = silver[source].join(
-            valid_df.select(key).distinct(), on=key, how="left_anti")
+    for source, _flatten_fn, key, _failed in silver_specs:
+        # Only this batch's failed rows are (re-)written: older bad rows
+        # already sit in quarantine from their own batch, and the DELETE
+        # above is batch-scoped, so appending the cumulative invalid set
+        # would duplicate them on every daily run.
+        invalid = invalid_by_source[source]
+        if "_batch_id" in invalid.columns:
+            invalid = invalid.filter(F.col("_batch_id") == args.batch_id)
         if invalid.isEmpty():
             continue
         # ``to_json`` over an explicit struct of the Silver columns (never
         # ``struct("*")``, and never on a STRING column).
-        payload_cols = silver[source].columns
+        payload_cols = silver_payload_cols[source]
         payload_expr = (
             F.to_json(F.struct(*[F.col(c) for c in payload_cols]))
             if payload_cols else F.lit("null")
@@ -199,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         quarantine_df = invalid.select(
             F.lit(source).alias("source"),
             F.col(key).cast("string").alias("natural_key"),
-            F.lit(f"{source}_missing_key_or_required_fields").alias("failed_rules"),
+            F.col("_failed_rules").alias("failed_rules"),
             payload_expr.alias("payload_json"),
             F.lit(args.batch_id).alias("batch_id"),
             F.current_timestamp().alias("quarantined_at"),
@@ -257,8 +296,36 @@ def main(argv: list[str] | None = None) -> int:
                    WHERE batch_id = '{args.batch_id}'
         ) m
     """)
+    # Run metadata -- same ``ops.ops_pipeline_runs`` schema as local mode
+    # (one row per batch_id, replaced on re-run), so Databricks runs are
+    # auditable next to local ones instead of leaving no ops trail.
+    finished_at = datetime.now(UTC).replace(tzinfo=None)
+    silver_rows_total = sum(m[4] for m in metrics)
+    quarantined_total = spark.table(
+        f"{catalog}.silver.silver_quarantine").count()
+    run_detail = json.dumps(
+        {"bronze_inserted": bronze_inserted,
+         "silver_rows": silver_rows_total,
+         "quarantined_rows": int(quarantined_total), "dq": dq_rows},
+        default=str)
+    spark.sql(f"DELETE FROM {catalog}.ops.ops_pipeline_runs "
+              f"WHERE batch_id = '{args.batch_id}'")
+    run_df = spark.createDataFrame(
+        [(args.batch_id, started_at, finished_at, "databricks", "success",
+          "adverse_events,drug_recalls,hospitals", "",
+          int(sum(bronze_inserted.values())), int(silver_rows_total),
+          int(quarantined_total), run_detail)],
+        "batch_id STRING, started_at TIMESTAMP, finished_at TIMESTAMP, "
+        "mode STRING, status STRING, sources_ok STRING, "
+        "sources_failed STRING, bronze_rows BIGINT, silver_rows BIGINT, "
+        "quarantined_rows BIGINT, detail_json STRING",
+    )
+    (run_df.write.format("delta").mode("append")
+     .saveAsTable(f"{catalog}.ops.ops_pipeline_runs"))
+
     print(json.dumps({"batch_id": args.batch_id, "catalog": catalog,
-                      "status": "success", "dq": dq_rows}, default=str))
+                      "status": "success", "dq": dq_rows,
+                      "bronze_inserted": bronze_inserted}, default=str))
     return 0
 
 

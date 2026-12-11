@@ -149,6 +149,15 @@ class _FakeColumn:
     def cast(self, dtype):
         return _FakeColumn("cast", (self, dtype))
 
+    def desc(self):
+        return _FakeColumn("desc", (self,))
+
+    def asc(self):
+        return _FakeColumn("asc", (self,))
+
+    def over(self, window):
+        return _FakeColumn("row_number_over", (self, window))
+
     def isin(self, *values):
         return _FakeColumn("isin", (self, *values))
 
@@ -196,6 +205,32 @@ class _BoundColumn(_FakeColumn):
         super().__init__("bound", (value,))
 
 
+class _FakeWindowSpec:
+    """``Window.partitionBy(...).orderBy(...)`` spec (columns or names)."""
+
+    def __init__(self, partition_cols=(), order_cols=()):
+        self.partition_cols = tuple(partition_cols)
+        self.order_cols = tuple(order_cols)
+
+    def orderBy(self, *cols):  # noqa: N802 - mirrors Spark Window API
+        return _FakeWindowSpec(self.partition_cols, cols)
+
+    def partitionBy(self, *cols):  # noqa: N802
+        return _FakeWindowSpec(cols, self.order_cols)
+
+
+class _FakeWindow:
+    """Minimal stand-in for ``pyspark.sql.Window`` used by dedup tests."""
+
+    @staticmethod
+    def partitionBy(*cols):  # noqa: N802 - mirrors Spark Window API
+        return _FakeWindowSpec(cols)
+
+    @staticmethod
+    def orderBy(*cols):  # noqa: N802
+        return _FakeWindowSpec((), cols)
+
+
 def _make_functions() -> SimpleNamespace:
     def node(op, *args):
         return _FakeColumn(op, args)
@@ -218,6 +253,8 @@ def _make_functions() -> SimpleNamespace:
         length=lambda col: node("length", col),
         size=lambda col: node("size", col),
         coalesce=lambda *cols: node("coalesce", *cols),
+        concat_ws=lambda sep, *cols: node("concat_ws", sep, *cols),
+        row_number=lambda: node("row_number"),
         current_timestamp=lambda: node("current_timestamp"),
     )
 
@@ -515,6 +552,17 @@ def _eval(node, row):
             if value is not None:
                 return value
         return None
+    if op == "concat_ws":
+        sep, cols = args[0], args[1:]
+        values = [_eval(arg, row) for arg in cols]
+        return sep.join(str(v) for v in values if v is not None and v != "")
+    if op in ("desc", "asc"):
+        return _eval(args[0], row)
+    if op == "row_number_over":
+        # Per-row fallback; ``withColumn`` computes real partition ranks.
+        return 1
+    if op == "row_number":
+        return 1
     raise AssertionError(f"fake Spark cannot evaluate op {op!r}")
 
 
@@ -586,6 +634,12 @@ def _infer_type(node, field_map):
         return StringType()
     if op == "coalesce":
         return _infer_type(node._args[0], field_map) if node._args else NullType()
+    if op == "concat_ws":
+        return StringType()
+    if op in ("row_number", "row_number_over"):
+        return IntegerType()
+    if op in ("desc", "asc"):
+        return _infer_type(node._args[0], field_map)
     return StructType()
 
 
@@ -623,6 +677,55 @@ def _tree_ops(node):
         for arg in node._args:
             ops.extend(_tree_ops(arg))
     return ops
+
+
+def _window_col_name(item) -> str:
+    if isinstance(item, str):
+        return item.strip("`")
+    if isinstance(item, _FakeColumn):
+        if item._op in ("desc", "asc") and item._args:
+            return _window_col_name(item._args[0])
+        if item._op == "col" and item._args:
+            return str(item._args[0]).strip("`").split(".")[0]
+    return str(item)
+
+
+def _window_ranks(spec, rows) -> list[int]:
+    """Partition ``row_number()`` over a fake window spec (stable ties)."""
+    partition_names = [_window_col_name(c) for c in getattr(spec, "partition_cols", ())]
+    order_specs = []
+    for item in getattr(spec, "order_cols", ()):
+        descending = isinstance(item, _FakeColumn) and item._op == "desc"
+        order_specs.append((_window_col_name(item), descending))
+
+    def compare(i, j):
+        for col_name, descending in order_specs:
+            left, right = rows[i].get(col_name), rows[j].get(col_name)
+            if left is None and right is None:
+                continue
+            if left is None:
+                result = -1
+            elif right is None:
+                result = 1
+            elif left == right:
+                continue
+            else:
+                result = -1 if left < right else 1
+            return -result if descending else result
+        return i - j  # stable: earlier input wins an exact tie
+
+    groups: dict[str, list[int]] = {}
+    for idx, row in enumerate(rows):
+        key = json.dumps([row.get(n) for n in partition_names],
+                         default=str, sort_keys=True)
+        groups.setdefault(key, []).append(idx)
+    from functools import cmp_to_key
+
+    ranks = [0] * len(rows)
+    for indices in groups.values():
+        for rank, idx in enumerate(sorted(indices, key=cmp_to_key(compare)), start=1):
+            ranks[idx] = rank
+    return ranks
 
 
 class _FakeWriter:
@@ -687,6 +790,14 @@ class _FakeDataFrame:
             fields = [_field(f.name, dtype) if f.name == name else f for f in fields]
         else:
             fields.append(_field(name, dtype))
+        if isinstance(node, _FakeColumn) and node._op == "row_number_over":
+            ranks = _window_ranks(node._args[1], self._rows)
+            rows = []
+            for row, rank in zip(self._rows, ranks, strict=True):
+                new_row = dict(row)
+                new_row[name] = rank
+                rows.append(new_row)
+            return self._new(rows, fields)
         rows = []
         for row in self._rows:
             new_row = dict(row)
@@ -879,6 +990,7 @@ def _fake_spark_env(spark: _FakeSpark):
     sql_mod = ModuleType("pyspark.sql")
     sql_mod.functions = functions  # type: ignore[attr-defined]
     sql_mod.SparkSession = _FakeSparkSession  # type: ignore[attr-defined]
+    sql_mod.Window = _FakeWindow  # type: ignore[attr-defined]
     func_mod = ModuleType("pyspark.sql.functions")
     func_mod.__dict__.update(vars(functions))
     top = ModuleType("pyspark")

@@ -40,6 +40,7 @@ through ``try_cast``.
 
 from __future__ import annotations
 
+from datetime import date
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -128,6 +129,149 @@ _HOSPITAL_OUTPUT = (
     ("hospital_type", "string"), ("hospital_owner", "string"),
     ("emergency_service", "string"), ("overall_rating", "int"),
 )
+
+# Bronze audit columns optionally carried through ``flatten_*`` (when
+# ``preserve_audit=True``) so the cumulative rebuild can deduplicate by
+# natural key on the latest ``_ingested_at`` and scope quarantine/metrics
+# to the current batch. The default flatten output (no audit) is unchanged.
+AUDIT_COLUMNS = ("_batch_id", "_ingested_at")
+
+# Recall classifications accepted by the local DuckDB DQ engine
+# (``src.quality.dq_checks.validate_recall``): the three FDA classes plus
+# the legitimate interim "Not Yet Classified" enforcement value. Blank /
+# NULL also passes locally (no classification asserted), so Spark parity
+# keeps the same set rather than rejecting interim feed rows.
+VALID_RECALL_CLASSIFICATIONS = (
+    "Class I", "Class II", "Class III", "Not Yet Classified",
+)
+
+
+# --------------------------------------------------------------------------- #
+# Spark DQ parity with ``src.quality.dq_checks`` (local DuckDB engine)
+# --------------------------------------------------------------------------- #
+# Rule names below are exactly the local validator names, so a row
+# quarantined on Databricks carries the same ``failed_rules`` string a
+# local run would record. ``ae_bad_serious_flag`` is the one local rule
+# not reproduced: ``flatten_adverse`` already coerces malformed serious
+# flags to FALSE (ANSI-safe) and the local standardiser drops the raw
+# ``serious`` string before validation, so it can never fire there either.
+# ``hospital_bad_rating`` is likewise defence-in-depth: ``flatten_hospitals``
+# already maps out-of-domain ratings (e.g. "Not Available", "9") to NULL,
+# which both engines treat as valid, so the check only fires if a future
+# flatten change lets a raw out-of-range int through.
+
+
+def _is_blank(col_name: str):
+    """Column is NULL or a whitespace-only/empty string (local ``_blank``)."""
+    from pyspark.sql import functions as F
+
+    col = F.col(col_name)
+    return col.isNull() | (F.length(F.trim(col)) == 0)
+
+
+def _concat_failed_rules(*rule_conditions):
+    """``concat_ws(',', when(cond, 'rule'), ...)`` -- NULLs are skipped."""
+    from pyspark.sql import functions as F
+
+    return F.concat_ws(
+        ",", *[F.when(cond, F.lit(rule)) for cond, rule in rule_conditions])
+
+
+def adverse_failed_rules(today: date | None = None):
+    """Failed-rule expression for flattened adverse events (local parity)."""
+    from pyspark.sql import functions as F
+
+    today = today or date.today()
+    return _concat_failed_rules(
+        (_is_blank("safety_report_id"), "ae_missing_safety_report_id"),
+        (F.col("event_date").isNull(), "ae_missing_or_bad_event_date"),
+        (F.col("event_date") > F.lit(today), "ae_future_event_date"),
+        (_is_blank("drug_name"), "ae_missing_drug_name"),
+        (F.col("reactions").isNull() | (F.size(F.col("reactions")) == 0),
+         "ae_missing_reaction"),
+    )
+
+
+def recall_failed_rules(today: date | None = None):
+    """Failed-rule expression for flattened recalls (local parity)."""
+    from pyspark.sql import functions as F
+
+    today = today or date.today()
+    trimmed_classification = F.trim(F.col("classification"))
+    bad_classification = (
+        F.col("classification").isNotNull()
+        & (F.length(trimmed_classification) > 0)
+        & (trimmed_classification.isin(*VALID_RECALL_CLASSIFICATIONS) == False)  # noqa: E712
+    )
+    return _concat_failed_rules(
+        (_is_blank("recall_number"), "recall_missing_recall_number"),
+        (F.col("event_date").isNull(), "recall_missing_or_bad_event_date"),
+        (F.col("event_date") > F.lit(today), "recall_future_event_date"),
+        (_is_blank("product_description"), "recall_missing_product_description"),
+        (bad_classification, "recall_bad_classification"),
+    )
+
+
+def hospital_failed_rules():
+    """Failed-rule expression for flattened hospitals (local parity)."""
+    from pyspark.sql import functions as F
+
+    return _concat_failed_rules(
+        (_is_blank("facility_id"), "hospital_missing_facility_id"),
+        (_is_blank("facility_name"), "hospital_missing_facility_name"),
+        (F.col("state").isNull() | (F.length(F.trim(F.col("state"))) != 2),
+         "hospital_bad_state"),
+        (F.col("overall_rating").isNotNull()
+         & (F.col("overall_rating").isin(1, 2, 3, 4, 5) == False),  # noqa: E712
+         "hospital_bad_rating"),
+    )
+
+
+def split_valid_invalid(df: DataFrame, failed_rules_expr):
+    """Split ``df`` into (valid, invalid) on the failed-rules expression.
+
+    Adds a ``_failed_rules`` STRING column (comma-joined explicit rule
+    names, or ''/NULL when clean), drops it from the valid frame, and
+    keeps it on the invalid frame for ``silver_quarantine.failed_rules``.
+    """
+    from pyspark.sql import functions as F
+
+    annotated = df.withColumn("_failed_rules", failed_rules_expr)
+    rules = F.col("_failed_rules")
+    valid = annotated.filter(rules.isNull() | (rules == "")).drop("_failed_rules")
+    invalid = annotated.filter(rules.isNotNull() & (rules != ""))
+    return valid, invalid
+
+
+def deduplicate_latest(
+    df: DataFrame, key_col: str, order_col: str = "_ingested_at",
+) -> DataFrame:
+    """One row per ``key_col``: latest ``order_col`` wins (cumulative dedup).
+
+    Ties on ``order_col`` break on ``_batch_id`` descending when that
+    column is present (real ingestion timestamps differ per run; the
+    batch id is ``databricks-<date>`` so lexicographic order is
+    chronological). Frames without the order column fall back to a plain
+    ``dropDuplicates`` on the key.
+    """
+    from pyspark.sql import Window
+    from pyspark.sql import functions as F
+
+    if key_col not in getattr(df, "columns", []):
+        return df
+    if order_col not in df.columns and "_batch_id" not in df.columns:
+        return df.dropDuplicates([key_col])
+    order_cols = []
+    if order_col in df.columns:
+        order_cols.append(F.col(order_col).desc())
+    if "_batch_id" in df.columns:
+        order_cols.append(F.col("_batch_id").desc())
+    window = Window.partitionBy(F.col(key_col)).orderBy(*order_cols)
+    return (
+        df.withColumn("_dq_rn", F.row_number().over(window))
+        .filter(F.col("_dq_rn") == 1)
+        .drop("_dq_rn")
+    )
 
 
 def _column_sql(col_expr) -> str:
@@ -312,11 +456,12 @@ def _nested_field_any(df: DataFrame, parsed, struct_name: str, *field_names: str
         [F.col(f"{_quoted(struct_name)}.{_quoted(name)}") for name in candidates])
 
 
-def flatten_adverse(df: DataFrame) -> DataFrame:
+def flatten_adverse(df: DataFrame, preserve_audit: bool = False) -> DataFrame:
     from pyspark.sql import functions as F
 
     if not getattr(df, "columns", None):
         return _empty_output(df, _ADVERSE_OUTPUT)
+    audit_cols = [c for c in AUDIT_COLUMNS if preserve_audit and c in df.columns]
     parsed = _parsed_struct(df, ADVERSE_EVENT_SCHEMA_DDL)
 
     def txt(expr):
@@ -415,6 +560,7 @@ def flatten_adverse(df: DataFrame) -> DataFrame:
         F.upper(txt(primary_reaction)).alias("_primary_reaction_str"),
         txt(patient_sex).alias("patient_sex"),
         txt(reporter_country).alias("reporter_country"),
+        *[F.col(c) for c in audit_cols],
     )
     # Stage 2: ANSI-safe conversions. ``try_to_date`` accepts ISO and
     # compact dates and yields NULL for malformed ones (quarantine);
@@ -435,14 +581,16 @@ def flatten_adverse(df: DataFrame) -> DataFrame:
         .alias("seriousness_death"),
         F.col("patient_sex"),
         F.col("reporter_country"),
+        *[F.col(c) for c in audit_cols],
     )
 
 
-def flatten_recalls(df: DataFrame) -> DataFrame:
+def flatten_recalls(df: DataFrame, preserve_audit: bool = False) -> DataFrame:
     from pyspark.sql import functions as F
 
     if not getattr(df, "columns", None):
         return _empty_output(df, _RECALL_OUTPUT)
+    audit_cols = [c for c in AUDIT_COLUMNS if preserve_audit and c in df.columns]
     parsed = _parsed_struct(df, DRUG_RECALL_SCHEMA_DDL)
 
     def txt(expr):
@@ -474,6 +622,7 @@ def flatten_recalls(df: DataFrame) -> DataFrame:
         txt(any_field("distribution_pattern")).alias("distribution_pattern"),
         txt(any_field("product_type")).alias("product_type"),
         txt(any_field("voluntary_mandated")).alias("voluntary_mandated"),
+        *[F.col(c) for c in audit_cols],
     )
     return staged.select(
         F.col("recall_number"),
@@ -489,14 +638,16 @@ def flatten_recalls(df: DataFrame) -> DataFrame:
         F.col("distribution_pattern"),
         F.col("product_type"),
         F.col("voluntary_mandated"),
+        *[F.col(c) for c in audit_cols],
     )
 
 
-def flatten_hospitals(df: DataFrame) -> DataFrame:
+def flatten_hospitals(df: DataFrame, preserve_audit: bool = False) -> DataFrame:
     from pyspark.sql import functions as F
 
     if not getattr(df, "columns", None):
         return _empty_output(df, _HOSPITAL_OUTPUT)
+    audit_cols = [c for c in AUDIT_COLUMNS if preserve_audit and c in df.columns]
     parsed = _parsed_struct(df, HOSPITAL_SCHEMA_DDL)
 
     def txt(expr):
@@ -529,6 +680,7 @@ def flatten_hospitals(df: DataFrame) -> DataFrame:
         .alias("emergency_service"),
         txt(any_field("overall_rating", "Hospital overall rating"))
         .alias("_rating_str"),
+        *[F.col(c) for c in audit_cols],
     )
     return staged.select(
         F.col("facility_id"),
@@ -544,6 +696,7 @@ def flatten_hospitals(df: DataFrame) -> DataFrame:
         F.when(F.col("_rating_str").isin("1", "2", "3", "4", "5"),
                _try_cast_int("_rating_str"))
         .alias("overall_rating"),
+        *[F.col(c) for c in audit_cols],
     )
 
 
@@ -630,6 +783,13 @@ def silver_ddl(catalog: str) -> list[str]:
             batch_id STRING, source STRING, rule STRING, severity STRING,
             rows_in BIGINT, rows_passed BIGINT, rows_failed BIGINT,
             evaluated_at TIMESTAMP) USING DELTA""",
+        # Same schema as local DuckDB mode (``local_duckdb._DDL``) so a
+        # Databricks run records one pipeline_runs row per batch too.
+        f"""CREATE TABLE IF NOT EXISTS {catalog}.ops.ops_pipeline_runs (
+            batch_id STRING, started_at TIMESTAMP, finished_at TIMESTAMP,
+            mode STRING, status STRING, sources_ok STRING,
+            sources_failed STRING, bronze_rows BIGINT, silver_rows BIGINT,
+            quarantined_rows BIGINT, detail_json STRING) USING DELTA""",
         f"""CREATE TABLE IF NOT EXISTS {s}.silver_hospitals_scd2 (
             facility_id STRING, facility_name STRING, address STRING,
             city STRING, state STRING, zip_code STRING, county STRING,

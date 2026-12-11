@@ -60,7 +60,3 @@ class Settings:
             local_db_path=Path(_env("LOCAL_DB_PATH", "data/healthcare_local.duckdb")),
             watermark_path=Path(_env("WATERMARK_PATH", "data/state/watermark.json")),
         )
-
-    @property
-    def databricks_configured(self) -> bool:
-        return bool(self.databricks_host and self.databricks_token)

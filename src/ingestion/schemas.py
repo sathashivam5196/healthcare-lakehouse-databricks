@@ -43,18 +43,6 @@ class _Base(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
 
-class PatientInfo(_Base):
-    patient_sex: str | None = Field(default=None, validation_alias="patientsex")
-    onset_age: str | None = Field(default=None, validation_alias="patientonsetage")
-    reaction_names: list[str] = Field(default_factory=list)
-    drug_names: list[str] = Field(default_factory=list)
-
-    @field_validator("reaction_names", "drug_names", mode="before")
-    @classmethod
-    def _coerce(cls, v: Any) -> Any:  # pragma: no cover - defensive
-        return v or []
-
-
 class AdverseEventRaw(_Base):
     """One openFDA drug/event result."""
 

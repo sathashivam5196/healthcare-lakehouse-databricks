@@ -1,16 +1,27 @@
 name: Daily Healthcare Sync
 
-# 02:00 UTC daily + manual trigger. Local mode runs the full DuckDB pipeline
-# and publishes the executive brief as a job summary/artifact; choose
-# "databricks" (manual only) when workspace secrets are configured to upload
-# to Unity Catalog and trigger the Asset-Bundle job instead.
+permissions:
+  contents: read
+
+# 02:00 UTC daily + manual trigger.
+# - Scheduled runs automatically use Databricks mode when DATABRICKS_HOST
+#   and DATABRICKS_TOKEN secrets are configured, and fall back to local
+#   DuckDB mode only when they are not.
+# - Manual dispatch respects the explicit mode input choice.
+# - DATABRICKS_TOKEN is injected only into the Databricks execution step
+#   (and, presence-only, into the mode-determination step) -- never into
+#   a local-mode run.
+# - The validate step fails the run hard on status=failed, on 0 total
+#   ingested rows, or on any failed source other than CMS hospitals
+#   (Akamai HTTP 403 bot-blocking is expected on some networks and only
+#   earns a ::warning:: annotation; downstream hospitals are preserved).
 on:
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "local (DuckDB) or databricks (Unity Catalog)"
+        description: "local (DuckDB) or databricks (Unity Catalog); ignored on schedule when Databricks secrets are set"
         type: choice
         options: [local, databricks]
         default: local
@@ -30,9 +41,40 @@ jobs:
           cache: pip
       - name: Install
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Daily sync
+      - name: Determine mode
+        id: determine-mode
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          # Presence check only (non-empty test below); the token value is
+          # not passed to any local-mode execution step.
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_MODE" ]; then
+            echo "mode=$INPUT_MODE" >> "$GITHUB_OUTPUT"
+            echo "Using manually selected mode: $INPUT_MODE"
+          elif [ -n "${DATABRICKS_HOST:-}" ] && [ -n "${DATABRICKS_TOKEN:-}" ]; then
+            echo "mode=databricks" >> "$GITHUB_OUTPUT"
+            echo "Scheduled run with Databricks secrets configured: using databricks mode."
+          else
+            echo "mode=local" >> "$GITHUB_OUTPUT"
+            echo "::warning::DATABRICKS_HOST/DATABRICKS_TOKEN not configured; scheduled run falling back to local mode."
+          fi
+      - name: Daily sync (local)
+        if: steps.determine-mode.outputs.mode == 'local'
+        env:
+          FDA_API_KEY: ${{ secrets.FDA_API_KEY }}
+          CMS_HOSPITAL_CSV_URL: ${{ vars.CMS_HOSPITAL_CSV_URL }}
+          LIMIT: ${{ inputs.limit || '500' }}
+        run: |
+          set -euo pipefail
+          python -m src.ingestion --mode local --limit "$LIMIT" | tee sync-summary.json
+      - name: Daily sync (Databricks)
+        if: steps.determine-mode.outputs.mode == 'databricks'
         env:
           FDA_API_KEY: ${{ secrets.FDA_API_KEY }}
           CMS_HOSPITAL_CSV_URL: ${{ vars.CMS_HOSPITAL_CSV_URL }}
@@ -40,13 +82,64 @@ jobs:
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
           DATABRICKS_JOB_ID: ${{ vars.DATABRICKS_JOB_ID }}
           UC_CATALOG: ${{ vars.UC_CATALOG || 'healthcare_dev' }}
+          LIMIT: ${{ inputs.limit || '500' }}
         run: |
-          MODE="${{ inputs.mode || 'local' }}"
-          LIMIT="${{ inputs.limit || '500' }}"
-          python -m src.ingestion --mode "$MODE" --limit "$LIMIT" | tee sync-summary.json
+          set -euo pipefail
+          python -m src.ingestion --mode databricks --limit "$LIMIT" | tee sync-summary.json
+      - name: Validate sync summary (fail hard on real failures)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import sys
+
+          with open("sync-summary.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          status = data.get("status", "")
+          failed = (
+              data.get("sources_failed")
+              or data.get("failed_sources")
+              or data.get("failed")
+              or []
+          )
+          if isinstance(failed, str):
+              failed = [failed] if failed else []
+          files = (data.get("manifest") or {}).get("files") or {}
+          if files:
+              total = sum(
+                  int(v.get("rows", 0) or 0)
+                  for v in files.values() if isinstance(v, dict)
+              )
+          elif isinstance(data.get("bronze_inserted"), dict):
+              total = sum(int(v or 0) for v in data["bronze_inserted"].values())
+          elif isinstance(data.get("counts"), dict):
+              counts = data["counts"]
+              total = sum(int(counts.get(k, 0) or 0) for k in (
+                  "bronze_adverse_events", "bronze_drug_recalls",
+                  "bronze_hospitals"))
+          else:
+              total = 0
+          print(f"status={status} failed_sources={failed} "
+                f"total_rows_ingested={total}")
+          if status == "failed":
+              print("::error::Daily sync reported status=failed")
+              sys.exit(1)
+          if total == 0:
+              print("::error::Daily sync ingested 0 total rows across all "
+                    "sources; refusing to report success")
+              sys.exit(1)
+          if failed == ["hospitals"]:
+              print("::warning::Only CMS hospitals failed (expected Akamai "
+                    "HTTP 403 bot-blocking on some networks); continuing "
+                    "with FDA sources -- downstream hospitals are preserved")
+          elif failed:
+              print(f"::error::Daily sync failed sources: {failed}")
+              sys.exit(1)
+          PY
       - name: Executive brief (local runs)
-        if: ${{ inputs.mode != 'databricks' }}
+        if: steps.determine-mode.outputs.mode == 'local'
         run: |
+          set -euo pipefail
           python -m src.agent_ops.daily_brief | tee brief.md
           cat brief.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
