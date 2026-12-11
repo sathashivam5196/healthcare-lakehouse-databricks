@@ -11,6 +11,11 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+#: Default Gemini model for the AI Ops executive brief (free-tier Flash model).
+#: Overridable via the ``GEMINI_MODEL`` env var / repo variable.
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+
 @dataclass(frozen=True)
 class Settings:
     """All tunables for a daily sync. Loaded via :meth:`from_env`."""
@@ -25,6 +30,12 @@ class Settings:
     databricks_job_id: str = ""
     databricks_job_name: str = "healthcare_daily_job"
     databricks_poll_timeout_seconds: int = 1800
+    # Optional SQL warehouse for the AI Ops brief's Databricks KPI/DQ lookup
+    # (Statement Execution API). Empty = discover one via the warehouses API;
+    # any failure (paused/unconfigured) falls back to the sync JSON alone.
+    databricks_sql_warehouse_id: str = ""
+    gemini_api_key: str = ""
+    gemini_model: str = DEFAULT_GEMINI_MODEL
     local_db_path: Path = Path("data/healthcare_local.duckdb")
     watermark_path: Path = Path("data/state/watermark.json")
     http_timeout_seconds: float = 60.0
@@ -57,6 +68,13 @@ class Settings:
             databricks_poll_timeout_seconds=int(
                 _env("DATABRICKS_POLL_TIMEOUT_SECONDS", "1800") or "1800"
             ),
+            databricks_sql_warehouse_id=(
+                _env("DATABRICKS_SQL_WAREHOUSE_ID")
+                or _env("DATABRICKS_WAREHOUSE_ID")
+            ),
+            gemini_api_key=_env("GEMINI_API_KEY"),
+            gemini_model=_env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+            or DEFAULT_GEMINI_MODEL,
             local_db_path=Path(_env("LOCAL_DB_PATH", "data/healthcare_local.duckdb")),
             watermark_path=Path(_env("WATERMARK_PATH", "data/state/watermark.json")),
         )

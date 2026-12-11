@@ -6,7 +6,14 @@ without a "found in sys.modules" RuntimeWarning.
 
 from typing import Any
 
-__all__ = ["build_brief", "render_markdown"]
+__all__ = [
+    "build_brief",
+    "build_brief_from_sync_json",
+    "collect_aggregated_metrics",
+    "generate_ai_summary",
+    "read_sync_summary",
+    "render_markdown",
+]
 
 
 def __getattr__(name: str) -> Any:

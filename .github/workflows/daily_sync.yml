@@ -8,9 +8,14 @@ permissions:
 #   and DATABRICKS_TOKEN secrets are configured, and fall back to local
 #   DuckDB mode only when they are not.
 # - Manual dispatch respects the explicit mode input choice.
-# - DATABRICKS_TOKEN is injected only into the Databricks execution step
-#   (and, presence-only, into the mode-determination step) -- never into
-#   a local-mode run.
+# - DATABRICKS_TOKEN is injected only into the Databricks execution step,
+#   the mode-determination step (presence-only), and the AI Ops brief step
+#   (used only when mode=databricks; ignored in local mode) -- never into
+#   the local sync execution step.
+# - After validation, the AI Ops Executive Brief step runs for both modes:
+#   Gemini (aggregated metrics only, zero PHI) when GEMINI_API_KEY is set,
+#   otherwise a deterministic Markdown fallback. Its output goes to the
+#   step summary and the daily-brief artifact.
 # - The validate step fails the run hard on status=failed, on 0 total
 #   ingested rows, or on any failed source other than CMS hospitals
 #   (Akamai HTTP 403 bot-blocking is expected on some networks and only
@@ -136,17 +141,24 @@ jobs:
               print(f"::error::Daily sync failed sources: {failed}")
               sys.exit(1)
           PY
-      - name: Executive brief (local runs)
-        if: steps.determine-mode.outputs.mode == 'local'
+      - name: AI Ops Executive Brief
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.DATABRICKS_SQL_WAREHOUSE_ID }}
+          UC_CATALOG: ${{ vars.UC_CATALOG || 'healthcare_dev' }}
         run: |
           set -euo pipefail
-          python -m src.agent_ops.daily_brief | tee brief.md
-          cat brief.md >> "$GITHUB_STEP_SUMMARY"
+          python -m src.agent_ops.daily_brief --sync-json sync-summary.json --mode "${{ steps.determine-mode.outputs.mode }}" --ai-summary --output daily_brief.md
+          cat daily_brief.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: daily-brief-${{ github.run_id }}
           path: |
+            daily_brief.md
             data/reports/
             sync-summary.json
           retention-days: 30
