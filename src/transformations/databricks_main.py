@@ -166,10 +166,20 @@ def main(argv: list[str] | None = None) -> int:
         "batch_id STRING, source STRING, rule STRING, severity STRING, "
         "rows_in BIGINT, rows_passed BIGINT, rows_failed BIGINT",
     ).withColumn("evaluated_at", F.current_timestamp())
+    # Idempotent per batch_id: clear any rows a previous run of this batch
+    # appended before appending again, so re-runs never duplicate DQ rows
+    # (same guard as the quarantine and KPI writes below).
+    spark.sql(f"DELETE FROM {catalog}.ops.ops_dq_results "
+              f"WHERE batch_id = '{args.batch_id}'")
     (dq_df.write.format("delta").mode("append")
      .saveAsTable(f"{catalog}.ops.ops_dq_results"))
 
     # Quarantine: standardised rows excluded by the DQ filters above.
+    # Delete this batch's rows ONCE here (not per source): the loop below
+    # appends up to three sources for the same batch_id, and deleting
+    # again between sources would wipe the rows just written.
+    spark.sql(f"DELETE FROM {catalog}.silver.silver_quarantine "
+              f"WHERE batch_id = '{args.batch_id}'")
     for source, key, valid_df in (
         ("adverse_events", "safety_report_id", valid_ae),
         ("drug_recalls", "recall_number", valid_rec),
@@ -205,6 +215,18 @@ def main(argv: list[str] | None = None) -> int:
     # DIVIDE_BY_ZERO under spark.sql.ansi.enabled=true. No other numeric
     # cast/division exists in this entrypoint: DQ rows above are Python
     # ints from ``count()``, and the only other casts are STRING casts.
+    # Idempotent per batch_id (as above): a re-run replaces this batch's
+    # KPI rows instead of appending duplicates for the same batch_id.
+    spark.sql(f"DELETE FROM {catalog}.gold.gold_exec_kpis "
+              f"WHERE batch_id = '{args.batch_id}'")
+    # Metric names/ratios mirror the local DuckDB pipeline
+    # (``run_gold`` in local_duckdb.py, consumed by
+    # sql/gold_analytics_queries.sql Q1): counts are never NULL, and the
+    # two percentages are TRY_DIVIDE-guarded + COALESCE'd to 0 so an empty
+    # Silver batch yields 0.0 rather than NULL / DIVIDE_BY_ZERO.
+    # ``dq_pass_rate_pct`` is SUM(rows_passed)/SUM(rows_in) over this
+    # batch's ops rows just written above -- equivalent to the local
+    # passed/(passed+failed) formula because rows_in = passed + failed.
     spark.sql(f"""
         INSERT INTO {catalog}.gold.gold_exec_kpis
         SELECT '{args.batch_id}' AS batch_id, DATE('{args.batch_date}') AS metric_date,
@@ -213,6 +235,9 @@ def main(argv: list[str] | None = None) -> int:
                  COUNT(*) AS metric_value FROM {catalog}.silver.silver_adverse_events
           UNION ALL SELECT 'serious_adverse_events',
                  COUNT_IF(is_serious) FROM {catalog}.silver.silver_adverse_events
+          UNION ALL SELECT 'serious_pct',
+                 COALESCE(TRY_DIVIDE(100.0 * COUNT_IF(is_serious), COUNT(*)), 0)
+                   FROM {catalog}.silver.silver_adverse_events
           UNION ALL SELECT 'drug_recalls_total',
                  COUNT(*) FROM {catalog}.silver.silver_drug_recalls
           UNION ALL SELECT 'class_i_recalls',
@@ -226,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
                    FROM {catalog}.silver.silver_hospitals
           UNION ALL SELECT 'quarantined_rows',
                  COUNT(*) FROM {catalog}.silver.silver_quarantine
+          UNION ALL SELECT 'dq_pass_rate_pct',
+                 COALESCE(TRY_DIVIDE(100.0 * SUM(rows_passed), SUM(rows_in)), 0)
+                   FROM {catalog}.ops.ops_dq_results
+                   WHERE batch_id = '{args.batch_id}'
         ) m
     """)
     print(json.dumps({"batch_id": args.batch_id, "catalog": catalog,

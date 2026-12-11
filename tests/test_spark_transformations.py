@@ -20,6 +20,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from src.ingestion.schemas import AdverseEventRaw, EnforcementRaw, HospitalRaw
 from src.transformations import databricks_main
 from src.transformations.bronze import (
     BRONZE_COLUMNS,
@@ -805,6 +806,20 @@ class _FakeSpark:
 
     def sql(self, stmt):
         self.sql_calls.append(stmt)
+        # Minimal DELETE execution (batch-scoped) so idempotency tests can
+        # verify a re-run does not re-append rows: statements of the form
+        # ``DELETE FROM <table> WHERE batch_id = '<id>'`` drop that batch's
+        # rows from the stored fake table, mirroring Delta semantics.
+        delete_match = re.search(
+            r"DELETE\s+FROM\s+([\w.]+)\s+WHERE\s+batch_id\s*=\s*'([^']*)'",
+            stmt, re.I)
+        if delete_match and delete_match.group(1) in self.tables:
+            stored = self.tables[delete_match.group(1)]
+            kept = [r for r in stored._rows
+                    if r.get("batch_id") != delete_match.group(2)]
+            self.tables[delete_match.group(1)] = _FakeDataFrame(
+                kept, stored._fields, spark=self)
+            return _FakeDataFrame([], [], spark=self)
         match = re.search(r"CREATE TABLE IF NOT EXISTS\s+([\w.]+)\s*\((.*?)\)\s+USING",
                           stmt, re.S | re.I)
         if match and match.group(1) not in self.tables:
@@ -1077,6 +1092,94 @@ def test_flatten_hospitals_parses_raw_payload_and_rating():
     assert good["state"] == "CA"
     assert unrated["overall_rating"] is None
     assert isinstance(out._field_map()["overall_rating"], IntegerType)
+
+
+def _pydantic_line(model_cls, payload) -> str:
+    """Serialize exactly like the Databricks-mode client uploads to Bronze.
+
+    ``fetch_all_sources`` uses ``model_dump(by_alias=True, mode="json")``
+    and ``to_ndjson_bytes`` writes one such dict per NDJSON line. Pydantic
+    serializes by field name (``validation_alias`` is not a serialization
+    alias), so these lines carry snake_case keys -- the live-run shape
+    that used to quarantine every row.
+    """
+    dumped = model_cls.model_validate(payload).model_dump(
+        by_alias=True, mode="json")
+    return json.dumps(dumped)
+
+
+def test_flatten_adverse_parses_pydantic_serialized_payload():
+    line = _pydantic_line(AdverseEventRaw, adverse_payload())
+    dumped = json.loads(line)
+    # The serialized shape Silver must handle (properties are not dumped).
+    assert dumped["safety_report_id"] == "TEST-1"
+    assert dumped["receive_date"] == "2026-12-01"
+    assert dumped["seriousness_death"] == "0"
+    assert dumped["reporter_country"] is None
+    assert dumped["primarysource"]["reportercountry"] == "US"
+    assert "drug_name" not in dumped
+    with _fake_spark_env(_FakeSpark()):
+        out = flatten_adverse(_bronze_df([line]))
+    (row,) = out._rows
+    assert row == {
+        "safety_report_id": "TEST-1", "event_date": date(2026, 12, 1),
+        "drug_name": "TESTDRUG", "reactions": ["NAUSEA"],
+        "primary_reaction": "NAUSEA", "is_serious": True,
+        "seriousness_death": False, "patient_sex": "2", "reporter_country": "US",
+    }
+    # The entrypoint DQ filter must pass this row (not quarantine it).
+    assert row["safety_report_id"] and row["drug_name"] and row["event_date"]
+
+
+def test_flatten_recalls_parses_pydantic_serialized_payload():
+    line = _pydantic_line(EnforcementRaw, recall_payload())
+    dumped = json.loads(line)
+    assert dumped["initiation_date"] == "2026-11-15"
+    assert "recall_initiation_date" not in dumped
+    with _fake_spark_env(_FakeSpark()):
+        out = flatten_recalls(_bronze_df([line]))
+    (row,) = out._rows
+    assert row["recall_number"] == "D-001-2026"
+    assert row["event_date"] == date(2026, 12, 1)
+    assert row["initiation_date"] == date(2026, 11, 15)
+    assert row["classification"] == "Class II"
+    assert row["state"] == "CA"
+    assert row["recall_number"] and row["event_date"]
+
+
+def test_flatten_hospitals_parses_pydantic_serialized_payload():
+    line = _pydantic_line(HospitalRaw, hospital_payload())
+    dumped = json.loads(line)
+    assert dumped["facility_id"] == "123456"
+    assert dumped["overall_rating"] == 4
+    assert "Facility ID" not in dumped
+    with _fake_spark_env(_FakeSpark()):
+        out = flatten_hospitals(_bronze_df([line]))
+    (row,) = out._rows
+    assert row["facility_id"] == "123456"
+    assert row["facility_name"] == "Example General Hospital"
+    assert row["city"] == "Example City"
+    assert row["state"] == "CA"
+    assert row["zip_code"] == "90001"
+    assert row["county"] == "Example County"
+    assert row["hospital_type"] == "Acute Care Hospitals"
+    assert row["hospital_owner"] == "Voluntary non-profit - Private"
+    assert row["emergency_service"] == "Yes"
+    assert row["overall_rating"] == 4
+    assert row["facility_id"] and row["facility_name"] and len(row["state"]) == 2
+
+
+def test_flatten_adverse_drug_name_top_level_variants():
+    # Defensive alternates alongside the real nested shape: a producer
+    # that serializes the property (or a plain ``drugs`` list) must work.
+    top_level = {"safety_report_id": "S-TOP", "receive_date": "2026-12-01",
+                 "serious": "0", "drug_name": "topdrug"}
+    drugs_list = {"safetyreportid": "S-LIST", "receivedate": "20261201",
+                  "serious": "0", "drugs": ["listdrug"]}
+    with _fake_spark_env(_FakeSpark()):
+        out = flatten_adverse(_bronze_df(
+            [json.dumps(top_level), json.dumps(drugs_list)]))
+    assert [r["drug_name"] for r in out._rows] == ["TOPDRUG", "LISTDRUG"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1419,6 +1522,93 @@ def test_main_iso_recall_dates_parse_and_malformed_quarantined(capsys):
     dq = _table_rows(spark, f"{CATALOG}.ops.ops_dq_results")
     assert {(r["source"], r["rows_in"], r["rows_passed"]) for r in dq} \
         >= {("drug_recalls", 2, 1)}
+
+
+def test_main_pydantic_serialized_batch_not_quarantined(capsys):
+    """Live-run regression: Bronze NDJSON is Pydantic-serialized, and every
+    row of it used to land in quarantine (Silver 0 rows) because the
+    ``from_json`` paths expected raw-API keys only."""
+    spark = _FakeSpark(text_lines={
+        "adverse_events": [_pydantic_line(AdverseEventRaw, adverse_payload())],
+        "drug_recalls": [_pydantic_line(EnforcementRaw, recall_payload())],
+        "hospitals": [_pydantic_line(HospitalRaw, hospital_payload())],
+    })
+    with _fake_spark_env(spark):
+        assert databricks_main.main(_main_argv("b-pydantic")) == 0
+    assert '"status": "success"' in capsys.readouterr().out
+
+    adverse = _table_rows(spark, f"{CATALOG}.silver.silver_adverse_events")
+    assert [r["safety_report_id"] for r in adverse] == ["TEST-1"]
+    assert adverse[0]["drug_name"] == "TESTDRUG"
+    assert adverse[0]["reporter_country"] == "US"
+    recalls = _table_rows(spark, f"{CATALOG}.silver.silver_drug_recalls")
+    assert [r["recall_number"] for r in recalls] == ["D-001-2026"]
+    assert recalls[0]["initiation_date"] == date(2026, 11, 15)
+    hospitals = _table_rows(spark, f"{CATALOG}.silver.silver_hospitals")
+    assert [r["facility_id"] for r in hospitals] == ["123456"]
+    assert hospitals[0]["overall_rating"] == 4
+    assert _table_rows(spark, f"{CATALOG}.silver.silver_quarantine") == []
+
+    dq = _table_rows(spark, f"{CATALOG}.ops.ops_dq_results")
+    assert {(r["source"], r["rows_in"], r["rows_passed"], r["rows_failed"])
+            for r in dq} == {
+        ("adverse_events", 1, 1, 0), ("drug_recalls", 1, 1, 0),
+        ("hospitals", 1, 1, 0)}
+
+    # KPI write: clean non-null metric set, percentages guarded/coalesced,
+    # and the batch-scoped DELETE precedes the INSERT (idempotent re-run).
+    kpi_sql = next(s for s in spark.sql_calls
+                   if "INSERT INTO" in s and "gold_exec_kpis" in s)
+    kpi_norm = " ".join(kpi_sql.split())
+    for metric in ("adverse_events_total", "serious_adverse_events",
+                   "serious_pct", "drug_recalls_total", "class_i_recalls",
+                   "hospitals_total", "avg_hospital_rating",
+                   "quarantined_rows", "dq_pass_rate_pct"):
+        assert f"'{metric}'" in kpi_norm, metric
+    assert "COALESCE(TRY_DIVIDE(100.0 * COUNT_IF(is_serious), COUNT(*)), 0)" \
+        in kpi_norm
+    assert "COALESCE(TRY_DIVIDE(100.0 * SUM(rows_passed), SUM(rows_in)), 0)" \
+        in kpi_norm
+    for table in ("ops.ops_dq_results", "silver.silver_quarantine",
+                  "gold.gold_exec_kpis"):
+        assert any(f"DELETE FROM {CATALOG}.{table} "
+                   f"WHERE batch_id = 'b-pydantic'" in s
+                   for s in spark.sql_calls), table
+    delete_at = next(i for i, s in enumerate(spark.sql_calls)
+                     if "DELETE FROM" in s and "gold_exec_kpis" in s)
+    insert_at = spark.sql_calls.index(kpi_sql)
+    assert delete_at < insert_at
+
+
+def test_main_rerun_same_batch_does_not_duplicate_append_tables(capsys):
+    bad = adverse_payload(safety_id="TEST-BAD")
+    bad["patient"]["drug"] = [{"drugcharacterization": "1"}]
+    spark = _FakeSpark(text_lines={
+        "adverse_events": [_pydantic_line(AdverseEventRaw, adverse_payload()),
+                           _pydantic_line(AdverseEventRaw, bad)],
+        "drug_recalls": [_pydantic_line(EnforcementRaw, recall_payload())],
+        "hospitals": [_pydantic_line(HospitalRaw, hospital_payload())],
+    })
+    with _fake_spark_env(spark):
+        assert databricks_main.main(_main_argv("b-rerun")) == 0
+        assert databricks_main.main(_main_argv("b-rerun")) == 0
+    assert '"status": "success"' in capsys.readouterr().out
+
+    # Silver is overwritten and Bronze hash-deduped; append tables must be
+    # cleared per batch_id first, so nothing doubles on the second run.
+    assert len(_table_rows(spark, f"{CATALOG}.silver.silver_adverse_events")) == 1
+    quarantine = _table_rows(spark, f"{CATALOG}.silver.silver_quarantine")
+    assert [r["natural_key"] for r in quarantine] == ["TEST-BAD"]
+    assert all(r["batch_id"] == "b-rerun" for r in quarantine)
+    dq = _table_rows(spark, f"{CATALOG}.ops.ops_dq_results")
+    assert {(r["source"], r["batch_id"]) for r in dq} == {
+        ("adverse_events", "b-rerun"), ("drug_recalls", "b-rerun"),
+        ("hospitals", "b-rerun")}
+    deletes = [s for s in spark.sql_calls
+               if "DELETE FROM" in s and "gold_exec_kpis" in s]
+    inserts = [s for s in spark.sql_calls
+               if "INSERT INTO" in s and "gold_exec_kpis" in s]
+    assert len(deletes) == len(inserts) == 2
 
 
 @pytest.mark.parametrize("schema", [ADVERSE_EVENT_SCHEMA_DDL,

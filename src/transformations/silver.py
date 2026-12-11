@@ -16,6 +16,18 @@ error rule go to ``silver.silver_quarantine`` with rule names, metrics go to
 tracked-column hash -- changed hospitals close the prior version
 (``valid_to`` = day before the new version) and insert a new current row.
 
+Payload key shapes (both must parse -- see the ``*_SCHEMA_DDL`` below):
+the Databricks client uploads ``model_dump(by_alias=True, mode="json")``
+output, and Pydantic serializes by *field name* (``validation_alias`` is
+not a serialization alias), so live Bronze lines carry snake_case keys
+(``safety_report_id``, ``receive_date``, ``seriousness_death``,
+``initiation_date``, ``facility_id`` ...) while raw openFDA/CMS lines
+carry API keys (``safetyreportid``, ``receivedate``, ``Facility ID`` ...).
+Every field below therefore ``COALESCE``s all of its key variants, and
+``drug_name`` additionally falls back to ``patient.drug[0].medicinalproduct``
+(the ``drug_name``/``reaction_names``/``patient_sex`` properties on
+``AdverseEventRaw`` are not serialized at all).
+
 ANSI mode (Databricks Serverless sets ``spark.sql.ansi.enabled=true``):
 strict date parsing raises ``CANNOT_PARSE_TIMESTAMP`` on a format mismatch
 (e.g. an ISO ``2026-12-02`` value parsed as compact ``yyyyMMdd``), and a
@@ -41,26 +53,54 @@ TRACKED_HOSPITAL_COLS = (
 # ``from_json`` schemas (DDL form). openFDA/CMS payloads are schemaless JSON;
 # every scalar is read as STRING here and cast/standardised in the selects
 # below, mirroring the pydantic models in ``src.ingestion.schemas``.
+#
+# Each struct carries BOTH key spellings of every field: the raw API keys
+# (``safetyreportid``, ``receivedate``, ``recall_initiation_date``,
+# ``Facility ID`` ...) and the snake_case keys ``model_dump`` actually
+# serializes (``safety_report_id``, ``receive_date``,
+# ``initiation_date``, ``facility_id`` ...). Case-only variants
+# (``address``/``Address`` etc.) share one DDL field -- Spark field
+# resolution is case-insensitive -- while the selects still coalesce both
+# spellings so the JSON key is matched either way. ``drug_name`` is a
+# read-only @property on ``AdverseEventRaw`` and is never serialized; the
+# real payload nests it at ``patient.drug[0].medicinalproduct`` (kept as
+# the fallback below alongside top-level ``drug_name`` / ``drugs[0]``).
 ADVERSE_EVENT_SCHEMA_DDL = (
-    "struct<safetyreportid string, receivedate string, serious string, "
-    "seriousnessdeath string, primarysource struct<reportercountry string>, "
-    "patient struct<patientsex string, "
-    "reaction array<struct<reactionmeddrapt string>>, "
-    "drug array<struct<medicinalproduct string>>>>"
+    "struct<safetyreportid string, safety_report_id string, "
+    "receivedate string, receive_date string, "
+    "transmissiondate string, transmission_date_raw string, "
+    "transmission_date string, event_date string, serious string, "
+    "seriousnessdeath string, seriousness_death string, "
+    "reporter_country string, reportercountry string, patient_sex string, "
+    "drug_name string, drugs array<string>, "
+    "reactions array<string>, reaction_names array<string>, "
+    "primary_reaction string, "
+    "primarysource struct<reportercountry string, reporter_country string>, "
+    "patient struct<patientsex string, patient_sex string, "
+    "reaction array<struct<reactionmeddrapt string, reaction_name string, "
+    "name string>>, "
+    "drug array<struct<medicinalproduct string, drug_name string, "
+    "name string>>>>"
 )
 DRUG_RECALL_SCHEMA_DDL = (
-    "struct<recall_number string, report_date string, "
-    "recall_initiation_date string, classification string, status string, "
+    "struct<recall_number string, recallnumber string, report_date string, "
+    "event_date string, recall_initiation_date string, initiation_date string, "
+    "termination_date string, classification string, status string, "
     "recalling_firm string, product_description string, "
     "reason_for_recall string, state string, city string, "
     "distribution_pattern string, product_type string, "
     "voluntary_mandated string>"
 )
 HOSPITAL_SCHEMA_DDL = (
-    "struct<`Facility ID` string, `Facility Name` string, Address string, "
-    "City string, State string, `ZIP Code` string, `County/Parish` string, "
-    "`Hospital Type` string, `Hospital Ownership` string, "
-    "`Emergency Services` string, `Hospital overall rating` string>"
+    "struct<`Facility ID` string, facility_id string, FacilityId string, "
+    "`Facility Name` string, facility_name string, FacilityName string, "
+    "Address string, City string, State string, "
+    "`ZIP Code` string, zip_code string, ZipCode string, "
+    "`County/Parish` string, county string, "
+    "`Hospital Type` string, hospital_type string, "
+    "`Hospital Ownership` string, hospital_owner string, "
+    "`Emergency Services` string, emergency_service string, "
+    "`Hospital overall rating` string, overall_rating string>"
 )
 
 # (column, Spark type) of each ``flatten_*`` output -- used to build a typed
@@ -197,6 +237,81 @@ def _parsed_struct(df: DataFrame, schema_ddl: str):
     return None
 
 
+def _quoted(name: str) -> str:
+    """Backtick-quote ``name`` when it is not a bare identifier (CMS keys)."""
+    if name and all(ch.isalnum() or ch == "_" for ch in name):
+        return name
+    return f"`{name}`"
+
+
+def _coalesce_fields(cols):
+    """``F.coalesce`` over 1+ candidate columns (a single one stays bare)."""
+    from pyspark.sql import functions as F
+
+    if len(cols) == 1:
+        return cols[0]
+    return F.coalesce(*cols)
+
+
+def _field_any(df: DataFrame, parsed, *names: str):
+    """First non-null of ``names`` -- the snake_case/raw key variants.
+
+    ``parsed`` path (``from_json``): every name is a field of the DDL
+    schema above, so coalescing them is always resolvable. Legacy path
+    (already-parsed frames): only names actually present in ``df.columns``
+    are referenced (an absent candidate becomes a NULL string literal), so
+    either the raw-API frame or the Pydantic-serialized frame resolves.
+    """
+    from pyspark.sql import functions as F
+
+    if parsed is not None:
+        return _coalesce_fields([parsed[name] for name in names])
+    present = [name for name in names if name in df.columns]
+    if not present:
+        return F.lit(None).cast("string")
+    return _coalesce_fields([F.col(_quoted(name)) for name in present])
+
+
+def _struct_field_names(df: DataFrame, struct_name: str) -> set[str] | None:
+    """Sub-field names of struct column ``struct_name``, or None if unknown.
+
+    None means "schema carries no sub-field metadata" (e.g. the fake Spark
+    in tests): callers then reference every candidate, and missing keys
+    simply coalesce to NULL. A real Spark schema lets legacy frames
+    reference only the sub-fields they actually have.
+    """
+    fields = getattr(getattr(df, "schema", None), "fields", None)
+    if not fields:
+        return None
+    for field in fields:
+        if getattr(field, "name", None) != struct_name:
+            continue
+        sub = getattr(getattr(field, "dataType", None), "fields", None)
+        if not sub:
+            return None
+        return {getattr(f, "name", "") for f in sub}
+    return None
+
+
+def _nested_field_any(df: DataFrame, parsed, struct_name: str, *field_names: str):
+    """First non-null of ``struct_name.field`` over the key variants."""
+    from pyspark.sql import functions as F
+
+    if parsed is not None:
+        struct = parsed[struct_name]
+        return _coalesce_fields([struct[name] for name in field_names])
+    if struct_name not in df.columns:
+        return F.lit(None).cast("string")
+    known = _struct_field_names(df, struct_name)
+    candidates = [name for name in field_names
+                  if known is None or name in known
+                  or name.lower() in {k.lower() for k in known}]
+    if not candidates:
+        return F.lit(None).cast("string")
+    return _coalesce_fields(
+        [F.col(f"{_quoted(struct_name)}.{_quoted(name)}") for name in candidates])
+
+
 def flatten_adverse(df: DataFrame) -> DataFrame:
     from pyspark.sql import functions as F
 
@@ -204,35 +319,100 @@ def flatten_adverse(df: DataFrame) -> DataFrame:
         return _empty_output(df, _ADVERSE_OUTPUT)
     parsed = _parsed_struct(df, ADVERSE_EVENT_SCHEMA_DDL)
 
-    def field(name):
-        return parsed[name] if parsed is not None else F.col(name)
-
     def txt(expr):
         return expr.cast("string")
 
-    patient = parsed["patient"] if parsed is not None else F.col("patient")
-    drug = patient["drug"] if parsed is not None else F.col("patient.drug")
-    reaction = patient["reaction"] if parsed is not None else F.col("patient.reaction")
-    patient_sex = patient["patientsex"] if parsed is not None \
-        else F.col("patient.patientsex")
-    reporter_country = field("primarysource")["reportercountry"] \
-        if parsed is not None else F.col("primarysource.reportercountry")
+    def reaction_name(item):
+        return F.coalesce(txt(item["reactionmeddrapt"]),
+                          txt(item["reaction_name"]), txt(item["name"]))
+
+    # Key variants per field (Pydantic snake_case first -- that is what
+    # ``model_dump`` serializes -- then the raw openFDA keys). ``drug_name``
+    # is a @property on ``AdverseEventRaw`` and never serialized, so its
+    # candidates are the top-level spellings if a producer adds them, else
+    # the nested ``patient.drug[0].medicinalproduct`` the dump preserves.
     # ``element_at`` (not ``arr[0]``) is null-safe on empty/missing arrays
     # under ANSI mode; ``from_json`` of a malformed line yields a null
     # struct whose fields are all null, so bad rows flow to DQ quarantine.
+    if parsed is not None:
+        patient = parsed["patient"]
+        drug_elem = F.element_at(patient["drug"], 1)
+        reaction_arr = patient["reaction"]
+        drug_name = F.coalesce(
+            txt(parsed["drug_name"]),
+            txt(drug_elem["medicinalproduct"]),
+            txt(drug_elem["drug_name"]),
+            txt(drug_elem["name"]),
+            txt(F.element_at(parsed["drugs"], 1)),
+        )
+        reactions = F.coalesce(
+            F.transform(reaction_arr,
+                        lambda r: F.upper(reaction_name(r))),
+            parsed["reactions"], parsed["reaction_names"],
+        )
+        primary_reaction = F.coalesce(
+            txt(parsed["primary_reaction"]),
+            F.upper(reaction_name(F.element_at(reaction_arr, 1))),
+        )
+    else:
+        # Legacy parsed frames: reference only columns the frame carries
+        # (raw-API shape or Pydantic-serialized shape); absent candidates
+        # coalesce to NULL instead of raising an AnalysisException.
+        drug_candidates = []
+        if "drug_name" in df.columns:
+            drug_candidates.append(txt(F.col("drug_name")))
+        if "drugs" in df.columns:
+            drug_candidates.append(txt(F.element_at(F.col("drugs"), 1)))
+        reactions_candidates = []
+        if "reactions" in df.columns:
+            reactions_candidates.append(F.col("reactions"))
+        if "reaction_names" in df.columns:
+            reactions_candidates.append(F.col("reaction_names"))
+        primary_candidates = []
+        if "primary_reaction" in df.columns:
+            primary_candidates.append(txt(F.col("primary_reaction")))
+        if "patient" in df.columns:
+            drug_candidates.append(
+                txt(F.element_at(F.col("patient.drug"), 1)["medicinalproduct"]))
+            reactions_candidates.append(F.transform(
+                F.col("patient.reaction"),
+                lambda r: F.upper(txt(r["reactionmeddrapt"]))))
+            primary_candidates.append(F.upper(txt(
+                F.element_at(F.col("patient.reaction"), 1)["reactionmeddrapt"])))
+        drug_name = _coalesce_fields(drug_candidates) if drug_candidates \
+            else F.lit(None).cast("string")
+        reactions = _coalesce_fields(reactions_candidates) \
+            if reactions_candidates else F.lit(None)
+        primary_reaction = _coalesce_fields(primary_candidates) \
+            if primary_candidates else F.lit(None).cast("string")
+    patient_sex = F.coalesce(
+        _field_any(df, parsed, "patient_sex"),
+        _nested_field_any(df, parsed, "patient", "patientsex", "patient_sex"),
+    )
+    # ``reporter_country`` serializes as NULL (nothing populates the field
+    # from ``primarysource.reportercountry``); COALESCE falls through to
+    # the nested raw key, which is where the value actually lives.
+    reporter_country = F.coalesce(
+        _field_any(df, parsed, "reporter_country", "reportercountry"),
+        _nested_field_any(df, parsed, "primarysource",
+                          "reportercountry", "reporter_country"),
+    )
     # Stage 1 materialises the raw STRING date/flag fields under simple
     # names: the ANSI-safe helpers below build ``F.expr`` SQL text, which
     # needs a plain column reference rather than a ``from_json`` field access.
     staged = df.select(
-        txt(field("safetyreportid")).alias("safety_report_id"),
-        txt(field("receivedate")).alias("_event_date_str"),
-        txt(field("serious")).alias("_serious_str"),
-        txt(field("seriousnessdeath")).alias("_seriousness_death_str"),
-        F.upper(txt(F.element_at(drug, 1)["medicinalproduct"])).alias("drug_name"),
-        F.transform(reaction,
-                    lambda r: F.upper(txt(r["reactionmeddrapt"]))).alias("reactions"),
-        F.upper(txt(F.element_at(reaction, 1)["reactionmeddrapt"]))
-        .alias("primary_reaction"),
+        txt(_field_any(df, parsed, "safety_report_id", "safetyreportid"))
+        .alias("safety_report_id"),
+        txt(_field_any(df, parsed, "receive_date", "receivedate",
+                       "transmission_date_raw", "transmissiondate",
+                       "transmission_date", "event_date"))
+        .alias("_event_date_str"),
+        txt(_field_any(df, parsed, "serious")).alias("_serious_str"),
+        txt(_field_any(df, parsed, "seriousness_death", "seriousnessdeath"))
+        .alias("_seriousness_death_str"),
+        F.upper(txt(drug_name)).alias("drug_name"),
+        reactions.alias("reactions"),
+        F.upper(txt(primary_reaction)).alias("_primary_reaction_str"),
         txt(patient_sex).alias("patient_sex"),
         txt(reporter_country).alias("reporter_country"),
     )
@@ -246,7 +426,9 @@ def flatten_adverse(df: DataFrame) -> DataFrame:
         _ansi_safe_date("_event_date_str").alias("event_date"),
         F.col("drug_name"),
         F.col("reactions"),
-        F.col("primary_reaction"),
+        F.coalesce(F.col("_primary_reaction_str"),
+                   F.element_at(F.col("reactions"), 1))
+        .alias("primary_reaction"),
         F.coalesce(_try_cast_int("_serious_str").isin(1, 2), F.lit(False))
         .alias("is_serious"),
         F.coalesce(_try_cast_int("_seriousness_death_str") == 1, F.lit(False))
@@ -263,31 +445,35 @@ def flatten_recalls(df: DataFrame) -> DataFrame:
         return _empty_output(df, _RECALL_OUTPUT)
     parsed = _parsed_struct(df, DRUG_RECALL_SCHEMA_DDL)
 
-    def field(name):
-        return parsed[name] if parsed is not None else F.col(name)
-
     def txt(expr):
         return expr.cast("string")
+
+    def any_field(*names):
+        return _field_any(df, parsed, *names)
 
     # Two stages for the same reason as ``flatten_adverse``: materialise
     # the raw STRING dates under simple names, then parse them with the
     # ANSI-safe ``try_to_date`` helper (ISO or compact; NULL if malformed).
     # This is the reported Serverless crash: an ISO ``report_date`` such
-    # as ``2026-12-02`` no longer raises CANNOT_PARSE_TIMESTAMP.
+    # as ``2026-12-02`` no longer raises CANNOT_PARSE_TIMESTAMP. Dates are
+    # coalesced across spellings: ``report_date`` is identical in both
+    # shapes, but the initiation date serializes as ``initiation_date``
+    # (field name) while the raw API sends ``recall_initiation_date``.
     staged = df.select(
-        txt(field("recall_number")).alias("recall_number"),
-        txt(field("report_date")).alias("_event_date_str"),
-        txt(field("recall_initiation_date")).alias("_initiation_date_str"),
-        txt(field("classification")).alias("classification"),
-        txt(field("status")).alias("status"),
-        txt(field("recalling_firm")).alias("recalling_firm"),
-        txt(field("product_description")).alias("product_description"),
-        txt(field("reason_for_recall")).alias("reason_for_recall"),
-        F.upper(txt(field("state"))).alias("state"),
-        txt(field("city")).alias("city"),
-        txt(field("distribution_pattern")).alias("distribution_pattern"),
-        txt(field("product_type")).alias("product_type"),
-        txt(field("voluntary_mandated")).alias("voluntary_mandated"),
+        txt(any_field("recall_number", "recallnumber")).alias("recall_number"),
+        txt(any_field("report_date", "event_date")).alias("_event_date_str"),
+        txt(any_field("initiation_date", "recall_initiation_date"))
+        .alias("_initiation_date_str"),
+        txt(any_field("classification")).alias("classification"),
+        txt(any_field("status")).alias("status"),
+        txt(any_field("recalling_firm")).alias("recalling_firm"),
+        txt(any_field("product_description")).alias("product_description"),
+        txt(any_field("reason_for_recall")).alias("reason_for_recall"),
+        F.upper(txt(any_field("state"))).alias("state"),
+        txt(any_field("city")).alias("city"),
+        txt(any_field("distribution_pattern")).alias("distribution_pattern"),
+        txt(any_field("product_type")).alias("product_type"),
+        txt(any_field("voluntary_mandated")).alias("voluntary_mandated"),
     )
     return staged.select(
         F.col("recall_number"),
@@ -313,31 +499,36 @@ def flatten_hospitals(df: DataFrame) -> DataFrame:
         return _empty_output(df, _HOSPITAL_OUTPUT)
     parsed = _parsed_struct(df, HOSPITAL_SCHEMA_DDL)
 
-    def field(name):
-        if parsed is not None:
-            return parsed[name]
-        return F.col(f"`{name}`")
-
     def txt(expr):
         return expr.cast("string")
+
+    def any_field(*names):
+        return _field_any(df, parsed, *names)
 
     # Hospitals carry no date field; the ANSI risk here is the numeric
     # star rating. Stage 1 materialises it as a simple STRING column, then
     # ``try_cast`` converts it (NULL for "Not Available"/malformed values
     # instead of an ANSI cast error). The 1-5 ``when`` guard preserves the
-    # CMS rating domain exactly as before.
+    # CMS rating domain exactly as before. Every field coalesces the
+    # Pydantic snake_case key (``facility_id`` -- what ``model_dump``
+    # emits) with the CMS datastore/CSV display key (``Facility ID``).
     staged = df.select(
-        txt(field("Facility ID")).alias("facility_id"),
-        txt(field("Facility Name")).alias("facility_name"),
-        txt(field("Address")).alias("address"),
-        txt(field("City")).alias("city"),
-        F.upper(txt(field("State"))).alias("state"),
-        txt(field("ZIP Code")).alias("zip_code"),
-        txt(field("County/Parish")).alias("county"),
-        txt(field("Hospital Type")).alias("hospital_type"),
-        txt(field("Hospital Ownership")).alias("hospital_owner"),
-        txt(field("Emergency Services")).alias("emergency_service"),
-        txt(field("Hospital overall rating")).alias("_rating_str"),
+        txt(any_field("facility_id", "Facility ID", "FacilityId"))
+        .alias("facility_id"),
+        txt(any_field("facility_name", "Facility Name", "FacilityName"))
+        .alias("facility_name"),
+        txt(any_field("address", "Address")).alias("address"),
+        txt(any_field("city", "City")).alias("city"),
+        F.upper(txt(any_field("state", "State"))).alias("state"),
+        txt(any_field("zip_code", "ZIP Code", "ZipCode")).alias("zip_code"),
+        txt(any_field("county", "County/Parish", "County")).alias("county"),
+        txt(any_field("hospital_type", "Hospital Type")).alias("hospital_type"),
+        txt(any_field("hospital_owner", "Hospital Ownership"))
+        .alias("hospital_owner"),
+        txt(any_field("emergency_service", "Emergency Services"))
+        .alias("emergency_service"),
+        txt(any_field("overall_rating", "Hospital overall rating"))
+        .alias("_rating_str"),
     )
     return staged.select(
         F.col("facility_id"),
