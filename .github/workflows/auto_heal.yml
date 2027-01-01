@@ -1,0 +1,89 @@
+name: Auto Heal Daily Sync
+
+# Self-healing watchdog for the Daily Healthcare Sync pipeline.
+#
+# 1. Event-driven: as soon as a Daily Healthcare Sync run completes, the healer
+#    re-runs its failed jobs (up to MAX_ATTEMPTS) or, once the cap is reached,
+#    opens a deduplicated Issue with the log tail + Gemini diagnosis. A
+#    successful re-run auto-closes the Issue.
+# 2. Safety scan: every 2 hours (off the congested top of the hour) it scans
+#    recent runs, heals any failure the event missed, and runs a dead-man
+#    switch that opens one Issue if no daily run has succeeded for 26h.
+#
+# The healer never pushes code and never merges anything; code/data defects
+# are escalated as Issues for a human (or the Jarvis assistant) to fix.
+
+permissions:
+  contents: read
+
+on:
+  workflow_run:
+    workflows: ["Daily Healthcare Sync"]
+    types: [completed]
+  schedule:
+    # Off-minute, every 2 hours. GitHub cron is best-effort and top-of-hour
+    # slots are the most delayed; the dead-man switch covers missed schedules.
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Analyze only - do not rerun jobs or create issues"
+        type: boolean
+        default: false
+      max_attempts:
+        description: "Total run attempts before escalating to an Issue"
+        type: string
+        default: "3"
+
+# Queue overlapping healers instead of cancelling: a healer mid-rerun must
+# not be killed by the next event.
+concurrency:
+  group: auto-heal
+  cancel-in-progress: false
+
+jobs:
+  heal:
+    name: Detect, rerun, diagnose, escalate
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      # Populated only for the workflow_run event; empty on schedule/dispatch
+      # makes the script run a full scan.
+      TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      MAX_ATTEMPTS: ${{ inputs.max_attempts || '3' }}
+      LOOKBACK_HOURS: "36"
+      STALE_SUCCESS_HOURS: "26"
+      # Missed-run dispatch is opt-in to avoid duplicate daily runs while the
+      # GitHub schedule is merely delayed. Set repo variable
+      # AUTO_DISPATCH_MISSING=true to enable.
+      AUTO_DISPATCH_MISSING: ${{ vars.AUTO_DISPATCH_MISSING || 'false' }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install package (healer needs httpx)
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run auto-heal cycle
+        run: python -m src.agent_ops.auto_heal
+
+      - name: Healer summary
+        if: always()
+        run: |
+          echo "### Auto Heal" >> "$GITHUB_STEP_SUMMARY"
+          echo "Cycle finished. See the step log for the JSON summary; escalations appear as Issues labeled \`auto-heal\`." >> "$GITHUB_STEP_SUMMARY"

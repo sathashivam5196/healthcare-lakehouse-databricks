@@ -3,7 +3,7 @@ name: Daily Healthcare Sync
 permissions:
   contents: read
 
-# 02:00 UTC daily + manual trigger.
+# 02:17 UTC daily (off the congested top-of-hour slot) + manual trigger.
 # - Scheduled runs automatically use Databricks mode when DATABRICKS_HOST
 #   and DATABRICKS_TOKEN secrets are configured, and fall back to local
 #   DuckDB mode only when they are not.
@@ -22,7 +22,10 @@ permissions:
 #   earns a ::warning:: annotation; downstream hospitals are preserved).
 on:
   schedule:
-    - cron: "0 2 * * *"
+    # Off-minute (02:17 UTC = 07:47 IST): GitHub cron is best-effort and the
+    # top of the hour is the most delayed. The auto_heal workflow's dead-man
+    # switch catches a schedule that is delayed/dropped entirely.
+    - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -38,6 +41,9 @@ on:
 jobs:
   daily-sync:
     runs-on: ubuntu-latest
+    # The Databricks poll loop caps at ~30 min; 60 min is a hard ceiling so a
+    # hung API call never burns the account's Actions minutes for 6h.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

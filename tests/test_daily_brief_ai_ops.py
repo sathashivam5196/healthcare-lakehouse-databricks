@@ -419,7 +419,8 @@ def _workflow_steps(text: str) -> list[str]:
 def test_daily_sync_workflow_ai_ops_brief_step():
     text = (ROOT / ".github" / "workflows" / "daily_sync.yml").read_text(
         encoding="utf-8")
-    assert 'cron: "0 2 * * *"' in text
+    # Off-peak minute (17 past 02:00 UTC) to avoid the congested top-of-hour.
+    assert 'cron: "17 2 * * *"' in text
     steps = _workflow_steps(text)
     validate_idx = next(
         i for i, c in enumerate(steps) if "Validate sync summary" in c)
