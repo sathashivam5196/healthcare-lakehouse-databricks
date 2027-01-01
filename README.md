@@ -166,6 +166,26 @@ orchestrates the daily upload and triggers the job with the live
 `batch_id`/`batch_date`, rather than the job firing with placeholder
 schedule defaults (see the comment in `resources/healthcare_daily_job.yml`).
 
+## Self-healing operations
+
+The daily pipeline is designed to run unattended and recover from transient
+failures without manual reruns:
+
+- **In-process retries** — the Databricks trigger/poll calls retry throttling,
+  5xx, connection, and *"temporarily disabled"* platform errors with
+  exponential backoff; configuration errors fail fast.
+- **Auto-heal workflow** — [`.github/workflows/auto_heal.yml`](.github/workflows/auto_heal.yml)
+  re-runs failed jobs up to 3 attempts, then opens a deduplicated Issue with
+  the log tail, failure classification, and a Gemini diagnosis; successful
+  reruns auto-close the Issue. A 2-hour safety scan includes a 26-hour
+  dead-man switch for missed schedules.
+- **Jarvis voice control** — [`integrations/jarvis/`](integrations/jarvis/)
+  adds status / failed / rerun / issues / brief voice commands and an optional
+  30-minute local watcher to the Jarvis assistant.
+
+Full runbook, configuration, and incident rationale:
+[`docs/SELF_HEALING.md`](docs/SELF_HEALING.md).
+
 ## Enterprise Production Trade-Offs (Scoped Out for Free Edition)
 
 This repository deliberately targets what runs on a single Free Edition
@@ -177,7 +197,7 @@ workspace plus a laptop. The following production concerns are intentionally
 | Infrastructure as code | Asset Bundle variables only; catalog/schemas/volume are one-time DDL notes in `resources/healthcare_daily_job.yml` | Terraform-managed workspaces, Unity Catalog metastore, VPC/PrivateLink endpoints so job/storage traffic never traverses the public internet |
 | Identity & auth | Personal access token (`DATABRICKS_TOKEN`) from env/secrets | Service principals with OAuth (M2M) or workload identity federation; short-lived tokens, per-environment principals, rotation/audit — no long-lived PATs |
 | Unity Catalog governance | Tables created under the deploying user; no grants modelled | Explicit `GRANT`/`DENY` per principal, row/column-level security and Attribute-Based Access Control (ABAC) tags, metastore audit log shipping |
-| Alerting | GitHub Actions job status + `::warning::`/`::error::` annotations; `ops_pipeline_runs`/`ops_dq_results` for inspection | PagerDuty/Slack/email paging on failed runs, DQ pass-rate breaches, and stale-data SLOs, routed by severity |
+| Alerting | GitHub Actions job status + `::warning::`/`::error::` annotations; `ops_pipeline_runs`/`ops_dq_results`; auto-heal Issues with Gemini diagnosis + Jarvis voice/panel alerts (see [`docs/SELF_HEALING.md`](docs/SELF_HEALING.md)) | PagerDuty/Slack/email paging on failed runs, DQ pass-rate breaches, and stale-data SLOs, routed by severity |
 | Delta housekeeping | Append/overwrite writes only; no lifecycle policy | Scheduled `VACUUM` with retention bounds, Delta `OPTIMIZE`/Liquid Clustering maintenance, time-travel and table-retention policies per layer |
 | Promotion across workspaces (multi-workspace promotion) | Bundle targets `dev`/`prod` variables in one workspace-file layout | Separate dev/stage/prod workspaces, CI-driven bundle promotion with approvals, per-workspace secrets/identity, and drift detection |
 
@@ -282,5 +302,6 @@ tests/              offline unit/integration tests (mocked HTTP; no network)
 
 ## Documentation
 
-Full table/column dictionary, DQ rules, and caveats:
-[`docs/data_dictionary.md`](docs/data_dictionary.md).
+- [`docs/data_dictionary.md`](docs/data_dictionary.md) — full table/column dictionary, DQ rules, and caveats.
+- [`docs/SELF_HEALING.md`](docs/SELF_HEALING.md) — unattended daily operations, auto-retry/auto-rerun/Issue escalation, Jarvis commands, and the incident runbook.
+- [`integrations/jarvis/README.md`](integrations/jarvis/README.md) — Jarvis plugin install and voice commands.

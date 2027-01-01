@@ -73,6 +73,112 @@ def require_databricks_settings(settings: Settings) -> None:
             "Use --mode local for an offline DuckDB run.")
 
 
+#: HTTP status codes that are safe to retry (throttling / transient server).
+_RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+
+#: Lower-cased message fragments that mark a transient Databricks/API fault.
+#: The Dec-2026 org-wide outage ("Triggering new runs for organization ... is
+#: currently disabled temporarily") is the canonical case.
+_TRANSIENT_ERROR_NEEDLES = (
+    "temporarily disabled",
+    "disabled temporarily",
+    "currently disabled",
+    "try again",
+    "please retry",
+    "rate limit",
+    "too many requests",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "connection reset",
+    "connection aborted",
+    "remote end closed connection",
+    "timed out",
+    "timeout",
+    "internal server error",
+)
+
+
+def is_transient_databricks_error(exc: BaseException) -> bool:
+    """Whether ``exc`` is a retryable throttle/5xx/connection blip.
+
+    Inspects the SDK's ``status_code`` attribute when present and the
+    lower-cased message, so plain ``Exception`` fakes in tests behave like
+    the real ``databricks.sdk.errors`` hierarchy. Configuration errors
+    (bad token, missing job, malformed host) return ``False`` and fail fast.
+    """
+    status = getattr(exc, "status_code", None)
+    try:
+        if status is not None and int(status) in _RETRYABLE_STATUS:
+            return True
+    except (TypeError, ValueError):
+        pass
+    message = f"{type(exc).__name__}: {exc}".lower()
+    return any(needle in message for needle in _TRANSIENT_ERROR_NEEDLES)
+
+
+def _call_with_transient_retry(
+    operation: Callable[[], Any],
+    *,
+    what: str,
+    attempts: int = 5,
+    base_delay_seconds: float = 10.0,
+    max_delay_seconds: float = 120.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Call ``operation`` with exponential backoff on transient errors.
+
+    Delays between attempts are 10s, 20s, 40s, ... capped at 120s. The first
+    attempt has no delay. Non-transient errors propagate immediately so real
+    configuration/code defects are not masked by retries.
+    """
+    last_exc: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except Exception as exc:  # noqa: BLE001 - classifier decides re-raise
+            last_exc = exc
+            if attempt >= attempts or not is_transient_databricks_error(exc):
+                raise
+            delay = min(max_delay_seconds, base_delay_seconds * (2 ** (attempt - 1)))
+            logger.warning(
+                "%s attempt %d/%d failed transiently (%s); retrying in %.0fs",
+                what, attempt, attempts, exc, delay)
+            sleep(delay)
+    # The loop always returns or re-raises; this only satisfies type checkers.
+    raise last_exc  # type: ignore[misc]
+
+
+def _run_now_with_retry(
+    jobs: Any,
+    *,
+    job_id: int,
+    parameters: dict[str, Any],
+    sleep: Callable[[float], None],
+) -> Any:
+    return _call_with_transient_retry(
+        lambda: jobs.run_now(job_id=job_id, job_parameters=parameters),
+        what="Databricks jobs.run_now",
+        sleep=sleep)
+
+
+def _get_run_with_retry(
+    jobs: Any,
+    *,
+    run_id: int,
+    sleep: Callable[[float], None],
+) -> Any:
+    # Polling is already on a fixed interval, so use a short retry budget for
+    # the occasional dropped GET rather than the full trigger backoff.
+    return _call_with_transient_retry(
+        lambda: jobs.get_run(run_id),
+        what="Databricks jobs.get_run",
+        attempts=3,
+        base_delay_seconds=5.0,
+        max_delay_seconds=30.0,
+        sleep=sleep)
+
+
 def upload_and_run(
     settings: Settings,
     batches: dict[str, list[dict[str, Any]]],
@@ -124,14 +230,16 @@ def upload_and_run(
     parameters = {"catalog": settings.uc_catalog, "batch_id": batch_id,
                   "batch_date": batch_date.isoformat(),
                   "landing_volume": settings.uc_landing_volume}
-    run = workspace.jobs.run_now(job_id=int(job_id), job_parameters=parameters)
+    run = _run_now_with_retry(
+        workspace.jobs, job_id=int(job_id), parameters=parameters, sleep=sleep)
     run_id = run.run_id
     logger.info("triggered job %s run %s", job_id, run_id)
 
     deadline_polls = int(settings.databricks_poll_timeout_seconds
                          / max(poll_interval_seconds, 1)) + 1
     for _ in range(deadline_polls):
-        current = workspace.jobs.get_run(run_id)
+        current = _get_run_with_retry(
+            workspace.jobs, run_id=run_id, sleep=sleep)
         state = getattr(getattr(current, "state", None), "life_cycle_state", None)
         state_name = getattr(state, "name", str(state))
         result = getattr(getattr(current, "state", None), "result_state", None)
